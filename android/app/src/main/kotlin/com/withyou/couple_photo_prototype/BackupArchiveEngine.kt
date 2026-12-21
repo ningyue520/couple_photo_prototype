@@ -348,7 +348,12 @@ internal object BackupArchiveEngine {
     const val RESTORE_RB_TMP_DIR_NAME = ".restore_rb_tmp"
     const val TX_IMPORT_QUARANTINE_DIR_NAME = ".tx_import_artifacts"
     const val CODE_COMMITTED_CLEANUP_PENDING = "committed_cleanup_pending"
+    const val CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED = "committed_cleanup_verification_required"
     const val CODE_ROLLED_BACK_CLEANUP_PENDING = "rolled_back_cleanup_pending"
+
+    const val CAPTURE_STATE_NOT_STARTED = "NOT_STARTED"
+    const val CAPTURE_STATE_CAPTURED = "CAPTURED"
+    const val CAPTURE_STATE_UNCERTAIN = "UNCERTAIN"
 
     const val TX_PHASE_PREPARE = "PREPARE"
     const val TX_PHASE_SWAP_FILES = "SWAP_FILES"
@@ -364,6 +369,13 @@ internal object BackupArchiveEngine {
         ROLLBACK_INCOMPLETE,
     }
 
+    enum class UnverifiedLegacyCleanupResolution {
+        /** 默认安全策略：原位保留全部待核实导入文件，仅清理事务专属回滚仓与事务日志 */
+        KEEP_ALL_UNVERIFIED,
+        /** 仅删除调用方提供确凿 (relPath -> expectedSha256) 且实时摘要精确匹配的旧文件，其余一律保留 */
+        DELETE_ONLY_VERIFIED_DIGESTS,
+    }
+
     data class TxRecoveryResult(
         val status: TxRecoveryStatus,
         val errorCode: String? = null,
@@ -373,11 +385,17 @@ internal object BackupArchiveEngine {
         val walInvalidated: Boolean = false,
         val vaultNotified: Boolean = false,
         val txFileRemaining: Boolean = false,
+        val verificationRequired: Boolean = false,
+        val unverifiedItems: List<String> = emptyList(),
+        val statePersistenceFailed: Boolean = false,
+        val writeGateRequired: Boolean = false,
     ) {
         val handled: Boolean get() = status != TxRecoveryStatus.NO_TX
         val completedCleanly: Boolean
             get() = (status == TxRecoveryStatus.CLEANED_COMMITTED || status == TxRecoveryStatus.ROLLED_BACK) &&
-                !txFileRemaining
+                !txFileRemaining &&
+                !verificationRequired &&
+                !statePersistenceFailed
         val isCommitted: Boolean
             get() = status == TxRecoveryStatus.CLEANED_COMMITTED ||
                 status == TxRecoveryStatus.COMMITTED_CLEANUP_PENDING
@@ -394,7 +412,26 @@ internal object BackupArchiveEngine {
         val kind: String,
         val size: Long? = null,
         val sha256: String? = null,
+        val reason: String? = null,
     )
+
+    private data class InMemoryCleanupFallback(
+        val rootCaptureState: String,
+        val mediaImportsCaptureState: String,
+        val pendingImportEntries: List<PendingImportEntry>,
+        val unverifiedImportEntries: List<PendingImportEntry>,
+        val verificationRequired: Boolean,
+        val walInvalidated: Boolean,
+        val vaultNotified: Boolean,
+    )
+
+    private data class LibraryRefSnapshot(
+        val albumIds: Set<String>,
+        val photoIds: Set<String>,
+        val mediaNames: Set<String>,
+    )
+
+    private val inMemoryCleanupFallbacks = java.util.concurrent.ConcurrentHashMap<String, InMemoryCleanupFallback>()
 
     private val IMPORT_ARTIFACT_BASES = listOf("import_report_history.json", "import_triage_state.json")
     private const val MEDIA_IMPORTS_DIR_NAME = "media_imports"
@@ -2222,10 +2259,242 @@ internal object BackupArchiveEngine {
 
     /**
      * 检查当前 `filesDir` 是否存在尚未彻底终结清理的恢复事务日志。
-     * 供宿主冷启动、恢复入口或后台导入写作写入门禁边界判断。
+     * 供宿主冷启动、恢复入口或后台导入做写入门禁边界判断。
      */
     fun hasPendingRestoreTransaction(filesDir: File): Boolean =
         File(filesDir, RESTORE_TX_FILE_NAME).isFile
+
+    /**
+     * 精准判断宿主当前是否必须开启“导入写入门禁”（阻止后台导入向 `filesDir` 写入新报告/整理项/原生日志）：
+     * - 开启条件：存在 `PREPARE`/`SWAP_FILES`/损坏事务日志，或存在旧版无物理隔离且尚未可靠落盘 `CAPTURED` 的 `COMMITTED` 事务，
+     *   或存在待核实（`verificationRequired`）/状态双写失败残留事务；
+     * - 放行条件：不存在 `restore_tx.json`（`NO_TX`）、或 `ROLLED_BACK`、或新事务已将旧导入产物物理隔离在
+     *   `rollbackDir/.tx_import_artifacts` 且 `rootCaptureState == CAPTURED && mediaImportsCaptureState == CAPTURED && !verificationRequired`。
+     */
+    fun requiresImportWriteGate(filesDir: File): Boolean {
+        val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
+        if (!txFile.isFile) return false
+        val tx = try {
+            JSONObject(txFile.readText(StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            return true
+        }
+        val phase = tx.optString("phase", "").trim()
+        if (phase == TX_PHASE_PREPARE || phase == TX_PHASE_SWAP_FILES) return true
+        if (phase == TX_PHASE_ROLLED_BACK) return false
+        if (phase != TX_PHASE_COMMITTED) return true
+
+        val sessionId = tx.optString("sessionId", "").trim()
+        val rollbackPath = tx.optString("rollbackDir", "").trim()
+        val key = inMemoryFallbackKey(filesDir, sessionId, rollbackPath)
+        val mem = inMemoryCleanupFallbacks[key]
+        if (mem != null && (mem.verificationRequired || mem.rootCaptureState != CAPTURE_STATE_CAPTURED || mem.mediaImportsCaptureState != CAPTURE_STATE_CAPTURED)) {
+            return true
+        }
+        val sidecar = readMatchingSidecarProgress(filesDir, sessionId, TX_PHASE_COMMITTED, rollbackPath)
+        val rootState = resolveMergedCaptureState(tx, sidecar, "rootCaptureState")
+        val mediaState = resolveMergedCaptureState(tx, sidecar, "mediaImportsCaptureState")
+        val verificationReq = jsonOptBoolean(tx, "verificationRequired", false) ||
+            (sidecar != null && jsonOptBoolean(sidecar, "verificationRequired", false))
+        return verificationReq || rootState != CAPTURE_STATE_CAPTURED || mediaState != CAPTURE_STATE_CAPTURED
+    }
+
+    /**
+     * 仅用于测试模拟跨进程重启时清空进程内兜底状态表。
+     */
+    internal fun clearInMemoryCleanupStateForTestsOnly() {
+        inMemoryCleanupFallbacks.clear()
+    }
+
+    /**
+     * 显式核实并收敛处于待核实态（`verificationRequired == true`）的旧版已提交事务：
+     * - [UnverifiedLegacyCleanupResolution.KEEP_ALL_UNVERIFIED]：原位保留所有未核实导入文件不动，仅清理事务专属回滚仓与事务日志；
+     * - [UnverifiedLegacyCleanupResolution.DELETE_ONLY_VERIFIED_DIGESTS]：仅删除调用方提供 `(relPath -> expectedSha256)`
+     *   且磁盘实时摘要精确一致的文件，任何摘要缺失、读取失败或不匹配的文件均保留不动。
+     */
+    fun resolveUnverifiedCommittedCleanup(
+        filesDir: File,
+        resolution: UnverifiedLegacyCleanupResolution = UnverifiedLegacyCleanupResolution.KEEP_ALL_UNVERIFIED,
+        verifiedStaleFileDigests: Map<String, String> = emptyMap(),
+        onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
+        onVaultReplaced: () -> Unit = {},
+        cleanupFailureHook: ((String) -> Boolean)? = null,
+    ): TxRecoveryResult {
+        val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
+        val sidecarFile = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
+        if (!txFile.isFile) {
+            if (sidecarFile.exists()) {
+                try { sidecarFile.delete() } catch (_: Throwable) {}
+            }
+            return TxRecoveryResult(TxRecoveryStatus.NO_TX)
+        }
+        val tx = try {
+            JSONObject(txFile.readText(StandardCharsets.UTF_8))
+        } catch (_: Exception) {
+            return recoverIncompleteRestoreDetailed(
+                filesDir = filesDir,
+                onInvalidateStateWal = onInvalidateStateWal,
+                onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                onVaultReplaced = onVaultReplaced,
+                cleanupFailureHook = cleanupFailureHook,
+            )
+        }
+        if (tx.optString("phase", "").trim() != TX_PHASE_COMMITTED) {
+            return executeTxRollback(
+                filesDir = filesDir,
+                txFile = txFile,
+                tx = tx,
+                onInvalidateStateWal = onInvalidateStateWal,
+                onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                onVaultReplaced = onVaultReplaced,
+                cleanupFailureHook = cleanupFailureHook,
+            )
+        }
+
+        val sessionId = tx.optString("sessionId", "").trim()
+        val rollbackPath = tx.optString("rollbackDir", "").trim()
+        val rollbackDir = if (rollbackPath.isNotEmpty()) File(rollbackPath) else null
+        val replaceVault = jsonOptBoolean(tx, "replaceVault", false)
+        val touchedItems = parseStringArray(tx.optJSONArray("touchedItems")).filter(::isAllowedTxManagedItem)
+        val backedUpItems = parseStringArray(tx.optJSONArray("backedUpItems")).filter(::isAllowedTxManagedItem)
+        val quarantinedImportItems = parseStringArray(tx.optJSONArray("quarantinedImportItems"))
+            .filter(::isLocalImportArtifactTopLevelName)
+        val sidecar = readMatchingSidecarProgress(filesDir, sessionId, TX_PHASE_COMMITTED, rollbackPath)
+        val fallbackKey = inMemoryFallbackKey(filesDir, sessionId, rollbackPath)
+        val mem = inMemoryCleanupFallbacks[fallbackKey]
+        val quarantinePath = tx.optString("importQuarantineDir", "").trim()
+            .ifEmpty { sidecar?.optString("importQuarantineDir", "")?.trim().orEmpty() }
+        val importQuarantineDir = if (quarantinePath.isNotEmpty()) {
+            File(quarantinePath)
+        } else if (rollbackDir != null) {
+            File(rollbackDir, TX_IMPORT_QUARANTINE_DIR_NAME).takeIf { it.exists() }
+        } else {
+            null
+        }
+
+        val failedItems = mutableListOf<String>()
+        val remainingUnverified = mutableListOf<PendingImportEntry>()
+
+        if (resolution == UnverifiedLegacyCleanupResolution.DELETE_ONLY_VERIFIED_DIGESTS) {
+            for ((rawPath, rawSha) in verifiedStaleFileDigests) {
+                val relPath = rawPath.trim()
+                val expectedSha = rawSha.trim()
+                if (!isSafePendingImportRelPath(relPath)) continue
+                val target = File(filesDir, relPath)
+                if (!target.exists()) continue
+                if (!target.isFile || !SHA256_HEX_REGEX.matches(expectedSha)) {
+                    remainingUnverified.add(PendingImportEntry(relPath = relPath, kind = if (target.isDirectory) "dir" else "file", reason = "invalid_verified_digest"))
+                    failedItems.add("hash:$relPath")
+                    continue
+                }
+                val currentSha = sha256FileChecked(target, relPath, cleanupFailureHook)
+                if (currentSha == null) {
+                    remainingUnverified.add(PendingImportEntry(relPath = relPath, kind = "file", size = target.length(), sha256 = expectedSha, reason = "digest_read_failed"))
+                    failedItems.add("hash:$relPath")
+                    continue
+                }
+                if (!currentSha.equals(expectedSha, ignoreCase = true)) {
+                    // 内容已改变（可能为新图库文件），原位保留不动
+                    continue
+                }
+                if (!deleteSingleTargetChecked(target, relPath, cleanupFailureHook) && target.exists()) {
+                    remainingUnverified.add(PendingImportEntry(relPath = relPath, kind = "file", size = target.length(), sha256 = expectedSha, reason = "delete_failed"))
+                    failedItems.add(relPath)
+                }
+            }
+        }
+
+        val walInvalidatedPrev = jsonOptBoolean(tx, "walInvalidated", false) ||
+            (sidecar != null && jsonOptBoolean(sidecar, "walInvalidated", false)) ||
+            (mem?.walInvalidated == true)
+        val vaultNotifiedPrev = !replaceVault ||
+            jsonOptBoolean(tx, "vaultNotified", false) ||
+            (sidecar != null && jsonOptBoolean(sidecar, "vaultNotified", false)) ||
+            (mem?.vaultNotified == true)
+
+        if (failedItems.isNotEmpty() || remainingUnverified.isNotEmpty()) {
+            val stillPendingObj = buildTxJsonObject(
+                sessionId = sessionId,
+                phase = TX_PHASE_COMMITTED,
+                rollbackDir = rollbackDir,
+                replaceVault = replaceVault,
+                touchedItems = touchedItems,
+                backedUpItems = backedUpItems,
+                importQuarantineDir = importQuarantineDir,
+                quarantinedImportItems = quarantinedImportItems,
+                importCleanupCaptured = false,
+                pendingImportCleanup = emptyList(),
+                walInvalidated = walInvalidatedPrev,
+                vaultNotified = vaultNotifiedPrev,
+                legacyCleanupAttempted = true,
+                rootCaptureState = CAPTURE_STATE_UNCERTAIN,
+                mediaImportsCaptureState = CAPTURE_STATE_UNCERTAIN,
+                verificationRequired = true,
+                unverifiedImportItems = remainingUnverified,
+            )
+            persistCommittedProgressWithFallback(
+                filesDir = filesDir,
+                txFile = txFile,
+                progressObj = stillPendingObj,
+                fallbackKey = fallbackKey,
+                rootCaptureState = CAPTURE_STATE_UNCERTAIN,
+                mediaImportsCaptureState = CAPTURE_STATE_UNCERTAIN,
+                pendingImportEntries = emptyList(),
+                unverifiedImportEntries = remainingUnverified,
+                verificationRequired = true,
+                walInvalidated = walInvalidatedPrev,
+                vaultNotified = vaultNotifiedPrev,
+                cleanupFailureHook = cleanupFailureHook,
+            )
+            return TxRecoveryResult(
+                status = TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
+                errorCode = CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED,
+                failedItems = failedItems.distinct(),
+                replacedVault = replaceVault,
+                walInvalidated = walInvalidatedPrev,
+                vaultNotified = vaultNotifiedPrev,
+                txFileRemaining = txFile.exists(),
+                verificationRequired = true,
+                unverifiedItems = remainingUnverified.map { it.relPath }.distinct(),
+                writeGateRequired = true,
+            )
+        }
+
+        // 显式核实完成：将事务推进到 CAPTURED & pending=[] & verificationRequired=false，再走统一终态收口
+        inMemoryCleanupFallbacks.remove(fallbackKey)
+        val resolvedTx = buildTxJsonObject(
+            sessionId = sessionId,
+            phase = TX_PHASE_COMMITTED,
+            rollbackDir = rollbackDir,
+            replaceVault = replaceVault,
+            touchedItems = touchedItems,
+            backedUpItems = backedUpItems,
+            importQuarantineDir = importQuarantineDir,
+            quarantinedImportItems = quarantinedImportItems,
+            importCleanupCaptured = true,
+            pendingImportCleanup = emptyList(),
+            walInvalidated = walInvalidatedPrev,
+            vaultNotified = vaultNotifiedPrev,
+            legacyCleanupAttempted = true,
+            rootCaptureState = CAPTURE_STATE_CAPTURED,
+            mediaImportsCaptureState = CAPTURE_STATE_CAPTURED,
+            verificationRequired = false,
+            unverifiedImportItems = emptyList(),
+        )
+        // 先尝试覆写 txFile/sidecar 清除旧的 UNCERTAIN 标记，再交 finalizeCommittedTx 删除回滚仓与日志
+        try { writeTxJsonAtomicChecked(txFile, resolvedTx, cleanupFailureHook) } catch (_: Throwable) {}
+        writeSidecarProgressAtomicChecked(filesDir, resolvedTx, cleanupFailureHook)
+        return finalizeCommittedTx(
+            filesDir = filesDir,
+            txFile = txFile,
+            tx = resolvedTx,
+            onInvalidateStateWal = onInvalidateStateWal,
+            onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+            onVaultReplaced = onVaultReplaced,
+            cleanupFailureHook = cleanupFailureHook,
+        )
+    }
 
     /**
      * 读取当前残留恢复事务的阶段名（`PREPARE`/`SWAP_FILES`/`COMMITTED`/`ROLLED_BACK`），不存在或损坏时返回 null。
@@ -2386,7 +2655,17 @@ internal object BackupArchiveEngine {
         return deleted && !target.exists()
     }
 
-    private fun sha256FileOrNull(file: File): String? {
+    private fun sha256FileOrNull(file: File): String? =
+        sha256FileChecked(file = file, hookLabel = null, cleanupFailureHook = null)
+
+    private fun sha256FileChecked(
+        file: File,
+        hookLabel: String?,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ): String? {
+        if (hookLabel != null && cleanupFailureHook?.invoke("hash:$hookLabel") == true) {
+            return null
+        }
         if (!file.isFile) return null
         return try {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -2416,7 +2695,8 @@ internal object BackupArchiveEngine {
                 val kind = obj.optString("kind", "file").trim().ifEmpty { "file" }
                 val size = if (obj.has("size") && !obj.isNull("size")) obj.optLong("size", -1L).takeIf { it >= 0L } else null
                 val sha = obj.optString("sha256", "").trim().ifEmpty { null }
-                result.add(PendingImportEntry(relPath = relPath, kind = kind, size = size, sha256 = sha))
+                val reason = obj.optString("reason", "").trim().ifEmpty { null }
+                result.add(PendingImportEntry(relPath = relPath, kind = kind, size = size, sha256 = sha, reason = reason))
             } else {
                 val relPath = arr.optString(i, "").trim()
                 if (!isSafePendingImportRelPath(relPath) || !seen.add(relPath)) continue
@@ -2434,8 +2714,52 @@ internal object BackupArchiveEngine {
                     put("kind", entry.kind)
                     if (entry.size != null) put("size", entry.size)
                     if (!entry.sha256.isNullOrBlank()) put("sha256", entry.sha256)
+                    if (!entry.reason.isNullOrBlank()) put("reason", entry.reason)
                 },
             )
+        }
+    }
+
+    private fun inMemoryFallbackKey(filesDir: File, sessionId: String, rollbackPath: String): String {
+        val canonicalDir = try {
+            filesDir.canonicalPath
+        } catch (_: Throwable) {
+            filesDir.absolutePath
+        }
+        return "$canonicalDir|$sessionId|$rollbackPath"
+    }
+
+    private fun normalizeCaptureState(raw: String?): String? = when (raw?.trim()) {
+        CAPTURE_STATE_NOT_STARTED -> CAPTURE_STATE_NOT_STARTED
+        CAPTURE_STATE_CAPTURED -> CAPTURE_STATE_CAPTURED
+        CAPTURE_STATE_UNCERTAIN -> CAPTURE_STATE_UNCERTAIN
+        else -> null
+    }
+
+    private fun resolveCaptureStateFromObj(obj: JSONObject?, key: String): String {
+        if (obj == null) return CAPTURE_STATE_NOT_STARTED
+        val explicit = normalizeCaptureState(obj.optString(key, ""))
+        if (explicit != null) return explicit
+        return if (jsonOptBoolean(obj, "importCleanupCaptured", false)) {
+            CAPTURE_STATE_CAPTURED
+        } else {
+            CAPTURE_STATE_NOT_STARTED
+        }
+    }
+
+    private fun resolveMergedCaptureState(tx: JSONObject, sidecar: JSONObject?, key: String): String {
+        val txState = resolveCaptureStateFromObj(tx, key)
+        if (sidecar == null) return txState
+        val scState = resolveCaptureStateFromObj(sidecar, key)
+        // UNCERTAIN 永不被旧的 NOT_STARTED 覆写；CAPTURED 仅在明确更晚更新时推进（用于显式核实收口）
+        val txUpdated = tx.optLong("updatedAtMs", 0L)
+        val scUpdated = sidecar.optLong("updatedAtMs", 0L)
+        return when {
+            txState == scState -> txState
+            txState == CAPTURE_STATE_NOT_STARTED -> scState
+            scState == CAPTURE_STATE_NOT_STARTED -> txState
+            scUpdated >= txUpdated -> scState
+            else -> txState
         }
     }
 
@@ -2462,7 +2786,30 @@ internal object BackupArchiveEngine {
         }
     }
 
-    private fun writeSidecarProgressAtomic(filesDir: File, progressObj: JSONObject): Boolean {
+    private fun writeTxJsonAtomicChecked(
+        txFile: File,
+        obj: JSONObject,
+        cleanupFailureHook: ((String) -> Boolean)? = null,
+    ): Boolean {
+        if (cleanupFailureHook?.invoke("write:$RESTORE_TX_FILE_NAME") == true) {
+            return false
+        }
+        return try {
+            writeTxJsonAtomic(txFile, obj)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun writeSidecarProgressAtomicChecked(
+        filesDir: File,
+        progressObj: JSONObject,
+        cleanupFailureHook: ((String) -> Boolean)? = null,
+    ): Boolean {
+        if (cleanupFailureHook?.invoke("write:$RESTORE_TX_PROGRESS_FILE_NAME") == true) {
+            return false
+        }
         val sidecar = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
         val tmp = File(filesDir, "$RESTORE_TX_PROGRESS_FILE_NAME.tmp")
         return try {
@@ -2479,8 +2826,264 @@ internal object BackupArchiveEngine {
         }
     }
 
+    private fun persistCommittedProgressWithFallback(
+        filesDir: File,
+        txFile: File,
+        progressObj: JSONObject,
+        fallbackKey: String,
+        rootCaptureState: String,
+        mediaImportsCaptureState: String,
+        pendingImportEntries: List<PendingImportEntry>,
+        unverifiedImportEntries: List<PendingImportEntry>,
+        verificationRequired: Boolean,
+        walInvalidated: Boolean,
+        vaultNotified: Boolean,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ): Boolean {
+        val txSaved = writeTxJsonAtomicChecked(txFile, progressObj, cleanupFailureHook)
+        val sidecarSaved = writeSidecarProgressAtomicChecked(filesDir, progressObj, cleanupFailureHook)
+        if (!txSaved && !sidecarSaved) {
+            inMemoryCleanupFallbacks[fallbackKey] = InMemoryCleanupFallback(
+                rootCaptureState = if (rootCaptureState == CAPTURE_STATE_NOT_STARTED) CAPTURE_STATE_UNCERTAIN else rootCaptureState,
+                mediaImportsCaptureState = if (mediaImportsCaptureState == CAPTURE_STATE_NOT_STARTED) CAPTURE_STATE_UNCERTAIN else mediaImportsCaptureState,
+                pendingImportEntries = pendingImportEntries.toList(),
+                unverifiedImportEntries = unverifiedImportEntries.toList(),
+                verificationRequired = true,
+                walInvalidated = walInvalidated,
+                vaultNotified = vaultNotified,
+            )
+            return false
+        }
+        inMemoryCleanupFallbacks.remove(fallbackKey)
+        return true
+    }
+
+    private fun extractLibraryRefSnapshot(dir: File?): LibraryRefSnapshot? {
+        if (dir == null) return null
+        val libFile = File(dir, ENTRY_LIBRARY)
+        if (!libFile.isFile) return null
+        return try {
+            val obj = JSONObject(libFile.readText(StandardCharsets.UTF_8))
+            val albums = obj.optJSONArray("albums") ?: return null
+            val albumIds = LinkedHashSet<String>()
+            val photoIds = LinkedHashSet<String>()
+            val mediaNames = LinkedHashSet<String>()
+            for (i in 0 until albums.length()) {
+                val album = albums.optJSONObject(i) ?: continue
+                val aid = album.optString("albumId", "").trim()
+                if (aid.isNotEmpty()) albumIds.add(aid)
+                val photos = album.optJSONArray("photos") ?: continue
+                for (j in 0 until photos.length()) {
+                    val photo = photos.optJSONObject(j) ?: continue
+                    val pid = photo.optString("id", "").trim()
+                    if (pid.isNotEmpty()) photoIds.add(pid)
+                    extractBaseFileName(photo.optString("assetPath", ""))?.let(mediaNames::add)
+                    extractBaseFileName(photo.optString("motionVideoPath", ""))?.let(mediaNames::add)
+                }
+            }
+            val trash = obj.optJSONArray("trashItems")
+            if (trash != null) {
+                for (i in 0 until trash.length()) {
+                    val item = trash.optJSONObject(i) ?: continue
+                    val pid = item.optString("id", "").trim()
+                    if (pid.isNotEmpty()) photoIds.add(pid)
+                    extractBaseFileName(item.optString("assetPath", ""))?.let(mediaNames::add)
+                    extractBaseFileName(item.optString("motionVideoPath", ""))?.let(mediaNames::add)
+                }
+            }
+            if (albumIds.isEmpty() && photoIds.isEmpty() && mediaNames.isEmpty()) null
+            else LibraryRefSnapshot(albumIds = albumIds, photoIds = photoIds, mediaNames = mediaNames)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun extractBaseFileName(rawPath: String): String? {
+        val clean = rawPath.trim()
+        if (clean.isEmpty()) return null
+        val slash = maxOf(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+        val name = if (slash >= 0) clean.substring(slash + 1) else clean
+        return name.trim().ifEmpty { null }
+    }
+
     /**
-     * 兼容内部清理入口：按事务隔离路径清理旧库导入产物（仅在已提交事务首次捕获时使用）。
+     * 跨进程双写失败兜底的严格新库归属判定：
+     * 仅在具备明确证据（`createdAtMs > txUpdatedAtMs`，或对比 `rollbackDir` 证明引用了仅属于当前新图库 B 的相册/照片/原件/新报告批次）
+     * 时判定为新图库文件并阻止误删，绝不误伤普通旧版遗留事务。
+     */
+    private fun isProvenNewLibraryArtifact(
+        file: File,
+        relPath: String,
+        txUpdatedAtMs: Long,
+        newOnlyAlbums: Set<String>,
+        newOnlyPhotos: Set<String>,
+        newOnlyMedia: Set<String>,
+        protectedOperationIds: Set<String>,
+        protectedBatchIds: Set<String>,
+    ): Boolean {
+        if (!file.isFile) return false
+        val obj = try {
+            JSONObject(file.readText(StandardCharsets.UTF_8))
+        } catch (_: Throwable) {
+            return false
+        }
+        val isReport = relPath.startsWith("import_report_history.json")
+        val isTriage = relPath.startsWith("import_triage_state.json")
+        val isJournal = relPath.startsWith("$MEDIA_IMPORTS_DIR_NAME/")
+
+        if (isReport || isTriage) {
+            val batches = obj.optJSONArray("batches") ?: return false
+            for (i in 0 until batches.length()) {
+                val batch = batches.optJSONObject(i) ?: continue
+                val createdAtMs = batch.optLong("createdAtMs", 0L)
+                if (txUpdatedAtMs > 0L && createdAtMs > txUpdatedAtMs) {
+                    return true
+                }
+                if (isReport) {
+                    val targetAlbumId = batch.optString("targetAlbumId", "").trim()
+                    if (targetAlbumId.isNotEmpty() && targetAlbumId in newOnlyAlbums) return true
+                    val items = batch.optJSONArray("items")
+                    if (items != null) {
+                        for (j in 0 until items.length()) {
+                            val pid = items.optJSONObject(j)?.optString("photoId", "")?.trim().orEmpty()
+                            if (pid.isNotEmpty() && pid in newOnlyPhotos) return true
+                        }
+                    }
+                } else {
+                    val photos = batch.optJSONArray("photos")
+                    if (photos != null) {
+                        for (j in 0 until photos.length()) {
+                            val pid = photos.optString(j, "").trim()
+                            if (pid.isNotEmpty() && pid in newOnlyPhotos) return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
+        if (isJournal) {
+            val opId = obj.optString("operationId", "").trim()
+            if (opId.isNotEmpty() && opId in protectedOperationIds) return true
+            val batchId = obj.optString("batchId", "").trim()
+            if (batchId.isNotEmpty() && batchId in protectedBatchIds) return true
+            val targetAlbumId = obj.optString("targetAlbumId", "").trim()
+            if (targetAlbumId.isNotEmpty() && targetAlbumId in newOnlyAlbums) return true
+            val createdAtMs = obj.optLong("createdAtMs", 0L)
+            if (txUpdatedAtMs > 0L && createdAtMs > txUpdatedAtMs) return true
+            val items = obj.optJSONArray("items")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    val record = item.optJSONObject("record") ?: item
+                    val pid = record.optString("photoId", "").trim().ifEmpty { record.optString("id", "").trim() }
+                    if (pid.isNotEmpty() && pid in newOnlyPhotos) return true
+                    val assetName = extractBaseFileName(record.optString("assetPath", ""))
+                    if (assetName != null && assetName in newOnlyMedia) return true
+                    val motionName = extractBaseFileName(record.optString("motionVideoPath", ""))
+                    if (motionName != null && motionName in newOnlyMedia) return true
+                }
+            }
+            return false
+        }
+        return false
+    }
+
+    private fun collectProtectedReportRefs(
+        reportFile: File,
+        protectedOperationIdsOut: MutableSet<String>,
+        protectedBatchIdsOut: MutableSet<String>,
+    ) {
+        if (!reportFile.isFile) return
+        try {
+            val obj = JSONObject(reportFile.readText(StandardCharsets.UTF_8))
+            val batches = obj.optJSONArray("batches") ?: return
+            for (i in 0 until batches.length()) {
+                val batch = batches.optJSONObject(i) ?: continue
+                val bid = batch.optString("batchId", "").trim()
+                if (bid.isNotEmpty()) protectedBatchIdsOut.add(bid)
+                val chunks = batch.optJSONArray("chunks") ?: continue
+                for (j in 0 until chunks.length()) {
+                    val opId = chunks.optJSONObject(j)?.optString("operationId", "")?.trim().orEmpty()
+                    if (opId.isNotEmpty()) protectedOperationIdsOut.add(opId)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun addOrUpdateUnverifiedEntry(
+        list: MutableList<PendingImportEntry>,
+        entry: PendingImportEntry,
+    ) {
+        val idx = list.indexOfFirst { it.relPath == entry.relPath }
+        if (idx >= 0) {
+            list[idx] = entry
+        } else {
+            list.add(entry)
+        }
+    }
+
+    private fun inventoryUncertainRoot(
+        filesDir: File,
+        unverifiedOut: MutableList<PendingImportEntry>,
+        failedOut: MutableList<String>,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ) {
+        val listedRoot = listDirChecked(filesDir, "filesDir", cleanupFailureHook)
+        if (listedRoot == null) {
+            failedOut.add("list:filesDir")
+            return
+        }
+        for (candidate in listedRoot) {
+            if (candidate.name == MEDIA_IMPORTS_DIR_NAME || !isLocalImportArtifactTopLevelName(candidate.name)) continue
+            if (!candidate.exists()) continue
+            val isDir = candidate.isDirectory
+            addOrUpdateUnverifiedEntry(
+                unverifiedOut,
+                PendingImportEntry(
+                    relPath = candidate.name,
+                    kind = if (isDir) "dir" else "file",
+                    size = if (isDir) null else candidate.length(),
+                    sha256 = if (isDir) null else sha256FileChecked(candidate, candidate.name, cleanupFailureHook),
+                    reason = "uncertain_root_scope",
+                ),
+            )
+        }
+    }
+
+    private fun inventoryUncertainMediaImports(
+        filesDir: File,
+        unverifiedOut: MutableList<PendingImportEntry>,
+        failedOut: MutableList<String>,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ) {
+        val mediaImportsDir = File(filesDir, MEDIA_IMPORTS_DIR_NAME)
+        if (!mediaImportsDir.isDirectory) return
+        val entries = listDirChecked(mediaImportsDir, MEDIA_IMPORTS_DIR_NAME, cleanupFailureHook)
+        if (entries == null) {
+            failedOut.add("list:$MEDIA_IMPORTS_DIR_NAME")
+            return
+        }
+        for (entry in entries) {
+            if (!entry.exists()) continue
+            val relPath = "$MEDIA_IMPORTS_DIR_NAME/${entry.name}"
+            val isDir = entry.isDirectory
+            addOrUpdateUnverifiedEntry(
+                unverifiedOut,
+                PendingImportEntry(
+                    relPath = relPath,
+                    kind = if (isDir) "dir" else "file",
+                    size = if (isDir) null else entry.length(),
+                    sha256 = if (isDir) null else sha256FileChecked(entry, relPath, cleanupFailureHook),
+                    reason = "uncertain_media_imports_scope",
+                ),
+            )
+        }
+    }
+
+    /**
+     * 兼容内部清理入口：按严格 fail-closed 规则清理旧库导入产物（枚举失败时不盲删）。
      */
     internal fun clearLocalImportArtifactsAfterCommit(
         filesDir: File,
@@ -2488,26 +3091,58 @@ internal object BackupArchiveEngine {
     ): Boolean {
         val failed = mutableListOf<String>()
         val pending = mutableListOf<PendingImportEntry>()
-        val captured = captureAndCleanLegacyImportArtifacts(
+        val unverified = mutableListOf<PendingImportEntry>()
+        val rootState = captureAndCleanLegacyRootScope(
             filesDir = filesDir,
+            txUpdatedAtMs = 0L,
+            newOnlyAlbums = emptySet(),
+            newOnlyPhotos = emptySet(),
+            newOnlyMedia = emptySet(),
+            protectedOperationIdsOut = linkedSetOf(),
+            protectedBatchIdsOut = linkedSetOf(),
             pendingOut = pending,
+            unverifiedOut = unverified,
             failedOut = failed,
             cleanupFailureHook = cleanupFailureHook,
         )
-        return captured && pending.isEmpty() && failed.isEmpty()
+        val mediaState = captureAndCleanLegacyMediaImportsScope(
+            filesDir = filesDir,
+            txUpdatedAtMs = 0L,
+            newOnlyAlbums = emptySet(),
+            newOnlyPhotos = emptySet(),
+            newOnlyMedia = emptySet(),
+            protectedOperationIds = emptySet(),
+            protectedBatchIds = emptySet(),
+            pendingOut = pending,
+            unverifiedOut = unverified,
+            failedOut = failed,
+            cleanupFailureHook = cleanupFailureHook,
+        )
+        return rootState == CAPTURE_STATE_CAPTURED &&
+            mediaState == CAPTURE_STATE_CAPTURED &&
+            pending.isEmpty() &&
+            unverified.isEmpty() &&
+            failed.isEmpty()
     }
 
-    private fun captureAndCleanLegacyImportArtifacts(
+    private fun captureAndCleanLegacyRootScope(
         filesDir: File,
+        txUpdatedAtMs: Long,
+        newOnlyAlbums: Set<String>,
+        newOnlyPhotos: Set<String>,
+        newOnlyMedia: Set<String>,
+        protectedOperationIdsOut: MutableSet<String>,
+        protectedBatchIdsOut: MutableSet<String>,
         pendingOut: MutableList<PendingImportEntry>,
+        unverifiedOut: MutableList<PendingImportEntry>,
         failedOut: MutableList<String>,
         cleanupFailureHook: ((String) -> Boolean)?,
-    ): Boolean {
-        var enumerationFailed = false
+    ): String {
         val listedRoot = listDirChecked(filesDir, "filesDir", cleanupFailureHook)
         if (listedRoot == null) {
-            enumerationFailed = true
             failedOut.add("list:filesDir")
+            // 首次目录枚举失败：严禁盲删顶层文件，直接转入 UNCERTAIN 待核实态
+            return CAPTURE_STATE_UNCERTAIN
         }
 
         val topLevelNames = LinkedHashSet<String>()
@@ -2516,7 +3151,7 @@ internal object BackupArchiveEngine {
             topLevelNames.add("$base.bak")
             topLevelNames.add("$base.tmp")
         }
-        listedRoot?.forEach { candidate ->
+        listedRoot.forEach { candidate ->
             if (candidate.name != MEDIA_IMPORTS_DIR_NAME && isLocalImportArtifactTopLevelName(candidate.name)) {
                 topLevelNames.add(candidate.name)
             }
@@ -2526,63 +3161,160 @@ internal object BackupArchiveEngine {
             val target = File(filesDir, name)
             if (!target.exists()) continue
             val isDir = target.isDirectory
+            if (!isDir && isProvenNewLibraryArtifact(
+                    file = target,
+                    relPath = name,
+                    txUpdatedAtMs = txUpdatedAtMs,
+                    newOnlyAlbums = newOnlyAlbums,
+                    newOnlyPhotos = newOnlyPhotos,
+                    newOnlyMedia = newOnlyMedia,
+                    protectedOperationIds = protectedOperationIdsOut,
+                    protectedBatchIds = protectedBatchIdsOut,
+                )
+            ) {
+                if (name.startsWith("import_report_history.json")) {
+                    collectProtectedReportRefs(target, protectedOperationIdsOut, protectedBatchIdsOut)
+                }
+                addOrUpdateUnverifiedEntry(
+                    unverifiedOut,
+                    PendingImportEntry(
+                        relPath = name,
+                        kind = "file",
+                        size = target.length(),
+                        sha256 = sha256FileChecked(target, name, cleanupFailureHook),
+                        reason = "proven_new_library_artifact",
+                    ),
+                )
+                continue
+            }
             val deleted = deleteSingleTargetChecked(target, name, cleanupFailureHook)
             if (!deleted && target.exists()) {
-                failedOut.add(name)
                 if (isDir) {
+                    failedOut.add(name)
                     pendingOut.add(PendingImportEntry(relPath = name, kind = "dir"))
                 } else {
-                    pendingOut.add(
-                        PendingImportEntry(
-                            relPath = name,
-                            kind = "file",
-                            size = target.length(),
-                            sha256 = sha256FileOrNull(target),
-                        ),
-                    )
-                }
-            }
-        }
-
-        val mediaImportsDir = File(filesDir, MEDIA_IMPORTS_DIR_NAME)
-        if (mediaImportsDir.isDirectory) {
-            val entries = listDirChecked(mediaImportsDir, MEDIA_IMPORTS_DIR_NAME, cleanupFailureHook)
-            if (entries == null) {
-                enumerationFailed = true
-                failedOut.add("list:$MEDIA_IMPORTS_DIR_NAME")
-            } else {
-                for (entry in entries) {
-                    val relPath = "$MEDIA_IMPORTS_DIR_NAME/${entry.name}"
-                    val isDir = entry.isDirectory
-                    val deleted = deleteTreeChecked(entry, relPath, cleanupFailureHook)
-                    if (!deleted && entry.exists()) {
-                        failedOut.add(relPath)
-                        if (isDir) {
-                            pendingOut.add(PendingImportEntry(relPath = relPath, kind = "dir"))
-                        } else {
-                            pendingOut.add(
-                                PendingImportEntry(
-                                    relPath = relPath,
-                                    kind = "file",
-                                    size = entry.length(),
-                                    sha256 = sha256FileOrNull(entry),
-                                ),
-                            )
-                        }
+                    val digest = sha256FileChecked(target, name, cleanupFailureHook)
+                    if (digest != null && SHA256_HEX_REGEX.matches(digest)) {
+                        failedOut.add(name)
+                        pendingOut.add(
+                            PendingImportEntry(
+                                relPath = name,
+                                kind = "file",
+                                size = target.length(),
+                                sha256 = digest,
+                            ),
+                        )
+                    } else {
+                        // 首次捕获即无法读取摘要：缺证据时绝不放入无摘要待删列表，转入待核实保留
+                        failedOut.add("hash:$name")
+                        addOrUpdateUnverifiedEntry(
+                            unverifiedOut,
+                            PendingImportEntry(
+                                relPath = name,
+                                kind = "file",
+                                size = target.length(),
+                                sha256 = null,
+                                reason = "missing_digest_on_capture",
+                            ),
+                        )
                     }
                 }
             }
         }
+        return CAPTURE_STATE_CAPTURED
+    }
 
-        return !enumerationFailed
+    private fun captureAndCleanLegacyMediaImportsScope(
+        filesDir: File,
+        txUpdatedAtMs: Long,
+        newOnlyAlbums: Set<String>,
+        newOnlyPhotos: Set<String>,
+        newOnlyMedia: Set<String>,
+        protectedOperationIds: Set<String>,
+        protectedBatchIds: Set<String>,
+        pendingOut: MutableList<PendingImportEntry>,
+        unverifiedOut: MutableList<PendingImportEntry>,
+        failedOut: MutableList<String>,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ): String {
+        val mediaImportsDir = File(filesDir, MEDIA_IMPORTS_DIR_NAME)
+        if (!mediaImportsDir.isDirectory) {
+            return CAPTURE_STATE_CAPTURED
+        }
+        val entries = listDirChecked(mediaImportsDir, MEDIA_IMPORTS_DIR_NAME, cleanupFailureHook)
+        if (entries == null) {
+            failedOut.add("list:$MEDIA_IMPORTS_DIR_NAME")
+            // 首次枚举 media_imports 失败：严禁后续无条件重扫清空，直接转入 UNCERTAIN 待核实态
+            return CAPTURE_STATE_UNCERTAIN
+        }
+        for (entry in entries) {
+            val relPath = "$MEDIA_IMPORTS_DIR_NAME/${entry.name}"
+            val isDir = entry.isDirectory
+            if (!isDir && isProvenNewLibraryArtifact(
+                    file = entry,
+                    relPath = relPath,
+                    txUpdatedAtMs = txUpdatedAtMs,
+                    newOnlyAlbums = newOnlyAlbums,
+                    newOnlyPhotos = newOnlyPhotos,
+                    newOnlyMedia = newOnlyMedia,
+                    protectedOperationIds = protectedOperationIds,
+                    protectedBatchIds = protectedBatchIds,
+                )
+            ) {
+                addOrUpdateUnverifiedEntry(
+                    unverifiedOut,
+                    PendingImportEntry(
+                        relPath = relPath,
+                        kind = "file",
+                        size = entry.length(),
+                        sha256 = sha256FileChecked(entry, relPath, cleanupFailureHook),
+                        reason = "proven_new_library_artifact",
+                    ),
+                )
+                continue
+            }
+            val deleted = deleteTreeChecked(entry, relPath, cleanupFailureHook)
+            if (!deleted && entry.exists()) {
+                if (isDir) {
+                    failedOut.add(relPath)
+                    pendingOut.add(PendingImportEntry(relPath = relPath, kind = "dir"))
+                } else {
+                    val digest = sha256FileChecked(entry, relPath, cleanupFailureHook)
+                    if (digest != null && SHA256_HEX_REGEX.matches(digest)) {
+                        failedOut.add(relPath)
+                        pendingOut.add(
+                            PendingImportEntry(
+                                relPath = relPath,
+                                kind = "file",
+                                size = entry.length(),
+                                sha256 = digest,
+                            ),
+                        )
+                    } else {
+                        failedOut.add("hash:$relPath")
+                        addOrUpdateUnverifiedEntry(
+                            unverifiedOut,
+                            PendingImportEntry(
+                                relPath = relPath,
+                                kind = "file",
+                                size = entry.length(),
+                                sha256 = null,
+                                reason = "missing_digest_on_capture",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        return CAPTURE_STATE_CAPTURED
     }
 
     /**
      * 统一幂等已提交终态清理引擎（供正常提交与冷启动自愈共用，零分叉）：
      * - 绝不回滚已提交的新图库；
-     * - 按事务专属隔离仓与已捕获清单清理旧导入产物，绝不重删新图库写入的记录；
-     * - 清理异常绝不跳过缓存失效；
-     * - 任一步清理或删除事务日志失败均返回 `COMMITTED_CLEANUP_PENDING`（`completedCleanly=false`）且可安全重试。
+     * - 新事务仅清理 `rollbackDir/.tx_import_artifacts`；旧版无隔离事务首次捕获失败后禁止无条件重扫清空当前目录；
+     * - 重试清理严格 fail-closed：摘要缺失、读取失败或无法证明归属时一律保留并标记待核实，绝不误删新库记录或误报完成；
+     * - 清理异常绝不跳过缓存失效；双写持久化失败时显式上报并登记进程内兜底门禁。
      */
     private fun finalizeCommittedTx(
         filesDir: File,
@@ -2602,6 +3334,9 @@ internal object BackupArchiveEngine {
         val quarantinedImportItems = parseStringArray(tx.optJSONArray("quarantinedImportItems"))
             .filter(::isLocalImportArtifactTopLevelName)
         val quarantinePathFromTx = tx.optString("importQuarantineDir", "").trim()
+        val txUpdatedAtMs = tx.optLong("updatedAtMs", 0L)
+        val fallbackKey = inMemoryFallbackKey(filesDir, sessionId, rollbackPath)
+        val mem = inMemoryCleanupFallbacks[fallbackKey]
 
         val sidecar = readMatchingSidecarProgress(
             filesDir = filesDir,
@@ -2620,57 +3355,89 @@ internal object BackupArchiveEngine {
             null
         }
 
-        val txCaptured = jsonOptBoolean(tx, "importCleanupCaptured", false)
-        val sidecarCaptured = sidecar != null && jsonOptBoolean(sidecar, "importCleanupCaptured", false)
-        var importCleanupCaptured = txCaptured || sidecarCaptured
+        var rootCaptureState = resolveMergedCaptureState(tx, sidecar, "rootCaptureState")
+        var mediaImportsCaptureState = resolveMergedCaptureState(tx, sidecar, "mediaImportsCaptureState")
+        if (mem != null) {
+            if (mem.rootCaptureState == CAPTURE_STATE_UNCERTAIN || rootCaptureState == CAPTURE_STATE_NOT_STARTED) {
+                rootCaptureState = mem.rootCaptureState
+            }
+            if (mem.mediaImportsCaptureState == CAPTURE_STATE_UNCERTAIN || mediaImportsCaptureState == CAPTURE_STATE_NOT_STARTED) {
+                mediaImportsCaptureState = mem.mediaImportsCaptureState
+            }
+        }
+
+        val txCapturedAny = jsonOptBoolean(tx, "importCleanupCaptured", false) ||
+            rootCaptureState == CAPTURE_STATE_CAPTURED ||
+            mediaImportsCaptureState == CAPTURE_STATE_CAPTURED
+        val sidecarCapturedAny = sidecar != null && (
+            jsonOptBoolean(sidecar, "importCleanupCaptured", false) ||
+                resolveCaptureStateFromObj(sidecar, "rootCaptureState") == CAPTURE_STATE_CAPTURED ||
+                resolveCaptureStateFromObj(sidecar, "mediaImportsCaptureState") == CAPTURE_STATE_CAPTURED
+            )
+
         val pendingImportEntries: MutableList<PendingImportEntry> = when {
-            sidecarCaptured && !txCaptured -> parsePendingImportEntries(sidecar.optJSONArray("pendingImportCleanup"))
-            sidecarCaptured && txCaptured -> {
-                // sidecar 与 tx 均已捕获时取更晚落盘的一份（优先保留尚未清空的剩余项或较新 updatedAtMs）
-                val txUpdated = tx.optLong("updatedAtMs", 0L)
-                val scUpdated = sidecar.optLong("updatedAtMs", 0L)
-                if (scUpdated >= txUpdated) {
+            mem != null -> mem.pendingImportEntries.toMutableList()
+            sidecarCapturedAny && !txCapturedAny -> parsePendingImportEntries(sidecar.optJSONArray("pendingImportCleanup"))
+            sidecarCapturedAny && txCapturedAny -> {
+                val txUp = tx.optLong("updatedAtMs", 0L)
+                val scUp = sidecar.optLong("updatedAtMs", 0L)
+                if (scUp >= txUp) {
                     parsePendingImportEntries(sidecar.optJSONArray("pendingImportCleanup"))
                 } else {
                     parsePendingImportEntries(tx.optJSONArray("pendingImportCleanup"))
                 }
             }
-            txCaptured -> parsePendingImportEntries(tx.optJSONArray("pendingImportCleanup"))
+            txCapturedAny -> parsePendingImportEntries(tx.optJSONArray("pendingImportCleanup"))
             else -> mutableListOf()
         }
+
+        val unverifiedEntries: MutableList<PendingImportEntry> = mutableListOf()
+        parsePendingImportEntries(tx.optJSONArray("unverifiedImportItems")).forEach { addOrUpdateUnverifiedEntry(unverifiedEntries, it) }
+        if (sidecar != null) {
+            parsePendingImportEntries(sidecar.optJSONArray("unverifiedImportItems")).forEach { addOrUpdateUnverifiedEntry(unverifiedEntries, it) }
+        }
+        mem?.unverifiedImportEntries?.forEach { addOrUpdateUnverifiedEntry(unverifiedEntries, it) }
+
+        var verificationRequired = jsonOptBoolean(tx, "verificationRequired", false) ||
+            (sidecar != null && jsonOptBoolean(sidecar, "verificationRequired", false)) ||
+            (mem?.verificationRequired == true) ||
+            rootCaptureState == CAPTURE_STATE_UNCERTAIN ||
+            mediaImportsCaptureState == CAPTURE_STATE_UNCERTAIN ||
+            unverifiedEntries.isNotEmpty()
+
         var walInvalidated = jsonOptBoolean(tx, "walInvalidated", false) ||
-            (sidecar != null && jsonOptBoolean(sidecar, "walInvalidated", false))
+            (sidecar != null && jsonOptBoolean(sidecar, "walInvalidated", false)) ||
+            (mem?.walInvalidated == true)
         var vaultNotified = if (!replaceVault) {
             true
         } else {
             jsonOptBoolean(tx, "vaultNotified", false) ||
-                (sidecar != null && jsonOptBoolean(sidecar, "vaultNotified", false))
+                (sidecar != null && jsonOptBoolean(sidecar, "vaultNotified", false)) ||
+                (mem?.vaultNotified == true)
         }
 
         val stagingTmpRoot = File(filesDir, RESTORE_RB_TMP_DIR_NAME)
         val failedItems = mutableListOf<String>()
 
-        // 1. 按事务隔离边界清理旧图库导入产物（任何异常均不得跳过后续缓存失效）
+        // 1. 按事务隔离边界与严格 fail-closed 归属核验清理旧图库导入产物（任何异常均不得跳过后续缓存失效）
         try {
             if (importQuarantineDir != null && importQuarantineDir.exists()) {
                 if (!deleteTreeChecked(importQuarantineDir, TX_IMPORT_QUARANTINE_DIR_NAME, cleanupFailureHook)) {
                     failedItems.add(TX_IMPORT_QUARANTINE_DIR_NAME)
                 }
             }
-            if (!importCleanupCaptured) {
-                val newlyPending = mutableListOf<PendingImportEntry>()
-                val capturedNow = captureAndCleanLegacyImportArtifacts(
-                    filesDir = filesDir,
-                    pendingOut = newlyPending,
-                    failedOut = failedItems,
-                    cleanupFailureHook = cleanupFailureHook,
-                )
-                if (capturedNow) {
-                    importCleanupCaptured = true
-                    pendingImportEntries.clear()
-                    pendingImportEntries.addAll(newlyPending)
-                }
-            } else if (pendingImportEntries.isNotEmpty()) {
+
+            // 为跨进程双写失败等极端场景准备新旧图库差异引用证据
+            val liveRefs = extractLibraryRefSnapshot(filesDir)
+            val oldRefs = extractLibraryRefSnapshot(rollbackDir)
+            val newOnlyAlbums = if (liveRefs != null && oldRefs != null) liveRefs.albumIds - oldRefs.albumIds else emptySet()
+            val newOnlyPhotos = if (liveRefs != null && oldRefs != null) liveRefs.photoIds - oldRefs.photoIds else emptySet()
+            val newOnlyMedia = if (liveRefs != null && oldRefs != null) liveRefs.mediaNames - oldRefs.mediaNames else emptySet()
+            val protectedOpIds = LinkedHashSet<String>()
+            val protectedBatchIds = LinkedHashSet<String>()
+
+            // 1a. 先对已有精确待删清单执行严格 fail-closed 摘要核验与清理
+            if (pendingImportEntries.isNotEmpty()) {
                 val stillPending = mutableListOf<PendingImportEntry>()
                 for (entry in pendingImportEntries) {
                     if (!isSafePendingImportRelPath(entry.relPath)) continue
@@ -2678,12 +3445,34 @@ internal object BackupArchiveEngine {
                     if (!target.exists()) continue
                     if (entry.kind == "file") {
                         if (!target.isFile) continue
-                        if (!entry.sha256.isNullOrBlank()) {
-                            val currentSha = sha256FileOrNull(target)
-                            // 若目标已被新图库覆写成不同内容，绝不误删新图库文件
-                            if (currentSha != null && !currentSha.equals(entry.sha256, ignoreCase = true)) {
-                                continue
-                            }
+                        val expectedSha = entry.sha256?.trim()
+                        if (expectedSha.isNullOrEmpty() || !SHA256_HEX_REGEX.matches(expectedSha)) {
+                            // 缺摘要证据：严禁删除！转入待核实并阻止误报完成
+                            verificationRequired = true
+                            failedItems.add("hash:${entry.relPath}")
+                            addOrUpdateUnverifiedEntry(
+                                unverifiedEntries,
+                                PendingImportEntry(
+                                    relPath = entry.relPath,
+                                    kind = "file",
+                                    size = target.length(),
+                                    sha256 = null,
+                                    reason = "missing_expected_digest",
+                                ),
+                            )
+                            continue
+                        }
+                        val currentSha = sha256FileChecked(target, entry.relPath, cleanupFailureHook)
+                        if (currentSha == null) {
+                            // 重试时摘要读取失败：缺证据时严禁删除，保留在待重试队列
+                            stillPending.add(entry)
+                            failedItems.add("hash:${entry.relPath}")
+                            continue
+                        }
+                        val sizeMismatch = entry.size != null && target.length() != entry.size
+                        if (!currentSha.equals(expectedSha, ignoreCase = true) || sizeMismatch) {
+                            // 确凿已被新图库同名替换：原位保留新文件，移出旧待删清单
+                            continue
                         }
                         if (!deleteSingleTargetChecked(target, entry.relPath, cleanupFailureHook) && target.exists()) {
                             stillPending.add(entry)
@@ -2704,6 +3493,62 @@ internal object BackupArchiveEngine {
                 }
                 pendingImportEntries.clear()
                 pendingImportEntries.addAll(stillPending)
+            }
+
+            // 1b. 处理顶层 filesDir 捕获状态：仅 NOT_STARTED 允许首次扫描清理；UNCERTAIN 严禁无条件清扫
+            when (rootCaptureState) {
+                CAPTURE_STATE_NOT_STARTED -> {
+                    val newlyPending = mutableListOf<PendingImportEntry>()
+                    rootCaptureState = captureAndCleanLegacyRootScope(
+                        filesDir = filesDir,
+                        txUpdatedAtMs = txUpdatedAtMs,
+                        newOnlyAlbums = newOnlyAlbums,
+                        newOnlyPhotos = newOnlyPhotos,
+                        newOnlyMedia = newOnlyMedia,
+                        protectedOperationIdsOut = protectedOpIds,
+                        protectedBatchIdsOut = protectedBatchIds,
+                        pendingOut = newlyPending,
+                        unverifiedOut = unverifiedEntries,
+                        failedOut = failedItems,
+                        cleanupFailureHook = cleanupFailureHook,
+                    )
+                    pendingImportEntries.addAll(newlyPending)
+                    if (rootCaptureState == CAPTURE_STATE_UNCERTAIN || unverifiedEntries.isNotEmpty()) {
+                        verificationRequired = true
+                    }
+                }
+                CAPTURE_STATE_UNCERTAIN -> {
+                    verificationRequired = true
+                    inventoryUncertainRoot(filesDir, unverifiedEntries, failedItems, cleanupFailureHook)
+                }
+            }
+
+            // 1c. 处理 media_imports/ 捕获状态：仅 NOT_STARTED 允许首次扫描清理；UNCERTAIN 严禁无条件清空
+            when (mediaImportsCaptureState) {
+                CAPTURE_STATE_NOT_STARTED -> {
+                    val newlyPending = mutableListOf<PendingImportEntry>()
+                    mediaImportsCaptureState = captureAndCleanLegacyMediaImportsScope(
+                        filesDir = filesDir,
+                        txUpdatedAtMs = txUpdatedAtMs,
+                        newOnlyAlbums = newOnlyAlbums,
+                        newOnlyPhotos = newOnlyPhotos,
+                        newOnlyMedia = newOnlyMedia,
+                        protectedOperationIds = protectedOpIds,
+                        protectedBatchIds = protectedBatchIds,
+                        pendingOut = newlyPending,
+                        unverifiedOut = unverifiedEntries,
+                        failedOut = failedItems,
+                        cleanupFailureHook = cleanupFailureHook,
+                    )
+                    pendingImportEntries.addAll(newlyPending)
+                    if (mediaImportsCaptureState == CAPTURE_STATE_UNCERTAIN || unverifiedEntries.isNotEmpty()) {
+                        verificationRequired = true
+                    }
+                }
+                CAPTURE_STATE_UNCERTAIN -> {
+                    verificationRequired = true
+                    inventoryUncertainMediaImports(filesDir, unverifiedEntries, failedItems, cleanupFailureHook)
+                }
             }
         } catch (_: Throwable) {
             failedItems.add("import_artifacts_cleanup")
@@ -2740,20 +3585,27 @@ internal object BackupArchiveEngine {
             }
         }
 
-        // 4. 独立清理暂存区与回滚仓（严格检查目录枚举与删除结果）
+        // 4. 独立清理暂存区与回滚仓（严格检查目录枚举与删除结果；未完成旧库安全捕获前保留回滚仓以保归属证据）
         if (stagingTmpRoot.exists() && !deleteTreeChecked(stagingTmpRoot, RESTORE_RB_TMP_DIR_NAME, cleanupFailureHook)) {
             failedItems.add(RESTORE_RB_TMP_DIR_NAME)
         }
-        if (rollbackDir != null && rollbackDir.exists()) {
+        val canSafelyDeleteRollbackDir = rootCaptureState == CAPTURE_STATE_CAPTURED &&
+            mediaImportsCaptureState == CAPTURE_STATE_CAPTURED &&
+            !verificationRequired
+        if (canSafelyDeleteRollbackDir && rollbackDir != null && rollbackDir.exists()) {
             if (!deleteTreeChecked(rollbackDir, "rollback_dir", cleanupFailureHook)) {
                 failedItems.add("rollback_dir")
             }
         }
 
+        val allScopesCaptured = rootCaptureState == CAPTURE_STATE_CAPTURED &&
+            mediaImportsCaptureState == CAPTURE_STATE_CAPTURED
         val quarantineCleared = importQuarantineDir == null || !importQuarantineDir.exists()
         val rollbackCleared = rollbackDir == null || !rollbackDir.exists()
         val stagingCleared = !stagingTmpRoot.exists()
-        val readyToDeleteTx = importCleanupCaptured &&
+        val readyToDeleteTx = allScopesCaptured &&
+            !verificationRequired &&
+            unverifiedEntries.isEmpty() &&
             pendingImportEntries.isEmpty() &&
             quarantineCleared &&
             walInvalidated &&
@@ -2771,33 +3623,56 @@ internal object BackupArchiveEngine {
             backedUpItems = backedUpItems,
             importQuarantineDir = importQuarantineDir,
             quarantinedImportItems = quarantinedImportItems,
-            importCleanupCaptured = importCleanupCaptured,
+            importCleanupCaptured = allScopesCaptured,
             pendingImportCleanup = pendingImportEntries,
             walInvalidated = walInvalidated,
             vaultNotified = vaultNotified,
+            legacyCleanupAttempted = true,
+            rootCaptureState = rootCaptureState,
+            mediaImportsCaptureState = mediaImportsCaptureState,
+            verificationRequired = verificationRequired,
+            unverifiedImportItems = unverifiedEntries,
         )
         val sidecarFile = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
 
         if (!readyToDeleteTx) {
-            // 持久化当前进展到 txFile 与独立 sidecar，保证哪怕 txFile 被锁或后续重试也能保护新库记录
-            val txSaved = try {
-                writeTxJsonAtomic(txFile, updatedTxObj)
-                true
-            } catch (_: Throwable) {
-                false
+            val persisted = persistCommittedProgressWithFallback(
+                filesDir = filesDir,
+                txFile = txFile,
+                progressObj = updatedTxObj,
+                fallbackKey = fallbackKey,
+                rootCaptureState = rootCaptureState,
+                mediaImportsCaptureState = mediaImportsCaptureState,
+                pendingImportEntries = pendingImportEntries,
+                unverifiedImportEntries = unverifiedEntries,
+                verificationRequired = verificationRequired,
+                walInvalidated = walInvalidated,
+                vaultNotified = vaultNotified,
+                cleanupFailureHook = cleanupFailureHook,
+            )
+            val statePersistFailed = !persisted
+            if (statePersistFailed) {
+                verificationRequired = true
+                failedItems.add("write:$RESTORE_TX_FILE_NAME")
+                failedItems.add("write:$RESTORE_TX_PROGRESS_FILE_NAME")
             }
-            val sidecarSaved = writeSidecarProgressAtomic(filesDir, updatedTxObj)
-            if (!txSaved && !sidecarSaved) {
-                failedItems.add(RESTORE_TX_FILE_NAME)
+            val effectiveCode = if (verificationRequired || statePersistFailed) {
+                CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED
+            } else {
+                CODE_COMMITTED_CLEANUP_PENDING
             }
             return TxRecoveryResult(
                 status = TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
-                errorCode = CODE_COMMITTED_CLEANUP_PENDING,
+                errorCode = effectiveCode,
                 failedItems = failedItems.distinct(),
                 replacedVault = replaceVault,
                 walInvalidated = walInvalidated,
                 vaultNotified = vaultNotified,
                 txFileRemaining = txFile.exists(),
+                verificationRequired = verificationRequired,
+                unverifiedItems = unverifiedEntries.map { it.relPath }.distinct(),
+                statePersistenceFailed = statePersistFailed,
+                writeGateRequired = verificationRequired || statePersistFailed || !allScopesCaptured,
             )
         }
 
@@ -2805,20 +3680,42 @@ internal object BackupArchiveEngine {
         val txDeleted = deleteSingleTargetChecked(txFile, RESTORE_TX_FILE_NAME, cleanupFailureHook)
         if (!txDeleted) {
             // 删除 txFile 失败时，立刻把“已捕获+已清完+WAL 已失效”同步写入 sidecar（并尽力更新 txFile），
-            // 确保后续重启绝不重删新图库写入的任何导入报告/整理项/journal。
-            try { writeTxJsonAtomic(txFile, updatedTxObj) } catch (_: Throwable) {}
-            writeSidecarProgressAtomic(filesDir, updatedTxObj)
+            // 若双写亦失败则启用进程内兜底并显式上报 statePersistenceFailed。
+            val persisted = persistCommittedProgressWithFallback(
+                filesDir = filesDir,
+                txFile = txFile,
+                progressObj = updatedTxObj,
+                fallbackKey = fallbackKey,
+                rootCaptureState = rootCaptureState,
+                mediaImportsCaptureState = mediaImportsCaptureState,
+                pendingImportEntries = emptyList(),
+                unverifiedImportEntries = emptyList(),
+                verificationRequired = false,
+                walInvalidated = walInvalidated,
+                vaultNotified = vaultNotified,
+                cleanupFailureHook = cleanupFailureHook,
+            )
+            val statePersistFailed = !persisted
+            val txFailList = mutableListOf(RESTORE_TX_FILE_NAME)
+            if (statePersistFailed) {
+                txFailList.add("write:$RESTORE_TX_FILE_NAME")
+                txFailList.add("write:$RESTORE_TX_PROGRESS_FILE_NAME")
+            }
             return TxRecoveryResult(
                 status = TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
-                errorCode = CODE_COMMITTED_CLEANUP_PENDING,
-                failedItems = listOf(RESTORE_TX_FILE_NAME),
+                errorCode = if (statePersistFailed) CODE_COMMITTED_CLEANUP_VERIFICATION_REQUIRED else CODE_COMMITTED_CLEANUP_PENDING,
+                failedItems = txFailList,
                 replacedVault = replaceVault,
                 walInvalidated = walInvalidated,
                 vaultNotified = vaultNotified,
                 txFileRemaining = txFile.exists(),
+                verificationRequired = statePersistFailed,
+                statePersistenceFailed = statePersistFailed,
+                writeGateRequired = statePersistFailed,
             )
         }
 
+        inMemoryCleanupFallbacks.remove(fallbackKey)
         if (sidecarFile.exists()) {
             val sidecarDeleted = deleteSingleTargetChecked(sidecarFile, RESTORE_TX_PROGRESS_FILE_NAME, cleanupFailureHook)
             if (!sidecarDeleted) {
@@ -3920,6 +4817,11 @@ internal object BackupArchiveEngine {
                 pendingImportCleanup = emptyList(),
                 walInvalidated = false,
                 vaultNotified = !replaceVault,
+                legacyCleanupAttempted = true,
+                rootCaptureState = CAPTURE_STATE_CAPTURED,
+                mediaImportsCaptureState = CAPTURE_STATE_CAPTURED,
+                verificationRequired = false,
+                unverifiedImportItems = emptyList(),
             )
             writeTxJsonAtomic(txFile, committedObj)
             committedTxObj = committedObj
@@ -4004,6 +4906,11 @@ internal object BackupArchiveEngine {
         pendingImportCleanup: List<PendingImportEntry> = emptyList(),
         walInvalidated: Boolean = false,
         vaultNotified: Boolean = !replaceVault,
+        legacyCleanupAttempted: Boolean = importCleanupCaptured,
+        rootCaptureState: String = if (importCleanupCaptured) CAPTURE_STATE_CAPTURED else CAPTURE_STATE_NOT_STARTED,
+        mediaImportsCaptureState: String = if (importCleanupCaptured) CAPTURE_STATE_CAPTURED else CAPTURE_STATE_NOT_STARTED,
+        verificationRequired: Boolean = false,
+        unverifiedImportItems: List<PendingImportEntry> = emptyList(),
     ): JSONObject = JSONObject().apply {
         put("sessionId", sessionId)
         put("phase", phase)
@@ -4021,8 +4928,15 @@ internal object BackupArchiveEngine {
             put("quarantinedImportItems", JSONArray().apply { quarantinedImportItems.forEach(::put) })
         }
         put("importCleanupCaptured", importCleanupCaptured)
+        put("legacyCleanupAttempted", legacyCleanupAttempted)
+        put("rootCaptureState", rootCaptureState)
+        put("mediaImportsCaptureState", mediaImportsCaptureState)
+        put("verificationRequired", verificationRequired)
         if (pendingImportCleanup.isNotEmpty()) {
             put("pendingImportCleanup", encodePendingImportEntries(pendingImportCleanup))
+        }
+        if (unverifiedImportItems.isNotEmpty()) {
+            put("unverifiedImportItems", encodePendingImportEntries(unverifiedImportItems))
         }
         put("walInvalidated", walInvalidated)
         put("vaultNotified", vaultNotified)
