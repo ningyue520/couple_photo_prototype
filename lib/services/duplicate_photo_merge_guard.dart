@@ -401,7 +401,18 @@ Future<({int repaired, T? report})> runLockedDuplicateMaintenanceAndOrphanPurge<
     if (cancelled()) return (repaired: repaired, report: null);
     final activePaths = await collectActiveMediaPaths();
     if (cancelled()) return (repaired: repaired, report: null);
-    return (repaired: repaired, report: await purgeOrphanMedia(activePaths));
+    if (MediaReferenceGuard.activeReaders.value != 0) {
+      return (repaired: repaired, report: null);
+    }
+    final finished = Completer<void>();
+    Future<void> waitForPurge() => finished.future;
+    MediaReferenceGuard.registerTrimBarrier(waitForPurge);
+    try {
+      return (repaired: repaired, report: await purgeOrphanMedia(activePaths));
+    } finally {
+      MediaReferenceGuard.unregisterTrimBarrier(waitForPurge);
+      finished.complete();
+    }
   });
 }
 

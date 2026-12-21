@@ -687,6 +687,16 @@ class _CouplePostcardExchangePanelState
         final voiceEntries = entries
             .where((e) => e.hasVoiceNote)
             .toList(growable: false);
+        final legacyVoice = widget.legacyVoiceNote;
+        final visibleLegacyVoice = legacyVoice != null &&
+                VoiceNoteAttachment.isValidFileName(legacyVoice.voiceFileName) &&
+                voiceEntries.any(
+                  (entry) =>
+                      entry.photoId == widget.photoId &&
+                      entry.voiceBlobHash.trim() == legacyVoice.voiceFileName,
+                )
+            ? null
+            : legacyVoice;
 
         final int hiddenEarlierCount = math.max(
           0,
@@ -846,8 +856,8 @@ class _CouplePostcardExchangePanelState
               ),
               const SizedBox(height: 12),
               if (legacyWhispers.isNotEmpty ||
-                  widget.legacyVoiceNote != null) ...<Widget>[
-                _buildLegacySoloMemorySection(legacyWhispers),
+                  visibleLegacyVoice != null) ...<Widget>[
+                _buildLegacySoloMemorySection(legacyWhispers, visibleLegacyVoice),
                 const SizedBox(height: 12),
               ],
               if (entries.isEmpty)
@@ -1137,8 +1147,10 @@ class _CouplePostcardExchangePanelState
     );
   }
 
-  Widget _buildLegacySoloMemorySection(List<WhisperNote> legacyWhispers) {
-    final legacyVoice = widget.legacyVoiceNote;
+  Widget _buildLegacySoloMemorySection(
+    List<WhisperNote> legacyWhispers,
+    VoiceNoteAttachment? legacyVoice,
+  ) {
     final int totalWhispers = legacyWhispers.length;
     final bool canCollapse = totalWhispers > _collapsedLegacyWhisperLimit;
     final int visibleCount = (!canCollapse || _legacyExpanded)

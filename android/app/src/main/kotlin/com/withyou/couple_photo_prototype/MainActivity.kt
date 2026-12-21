@@ -275,14 +275,25 @@ class MainActivity : FlutterFragmentActivity() {
                 if (File(appFilesDir, BackupArchiveEngine.RESTORE_TX_FILE_NAME).isFile) {
                     val outcome = storageGate.withExclusiveAccess {
                         var invalidatedInTx = false
+                        // Recovery can invoke the callback for a rollback as well as a commit.
+                        // Read the phase while holding the same exclusive storage gate so that
+                        // rollback never clears the original library's device-local state.
+                        val committedBeforeRecovery = try {
+                            JSONObject(File(appFilesDir, BackupArchiveEngine.RESTORE_TX_FILE_NAME).readText())
+                                .optString("phase") == BackupArchiveEngine.TX_PHASE_COMMITTED
+                        } catch (_: Exception) {
+                            false
+                        }
                         val recovery = BackupArchiveController.recoverIncompleteRestoreDetailed(
                             filesDir = appFilesDir,
                             onInvalidateStateWal = {
                                 // P1-N2-06: 排他锁内、删 txFile 前经 LibraryStateDb.processLock 同步清理 WAL 与 V11 同步态
                                 try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
-                                try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
-                                clearImportHistoryArtifactsForRestore(appFilesDir)
-                                invalidatedInTx = true
+                                if (committedBeforeRecovery) {
+                                    try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
+                                    clearImportHistoryArtifactsForRestore(appFilesDir)
+                                    invalidatedInTx = true
+                                }
                             },
                         )
                         if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED && recovery.replacedVault) {
@@ -292,14 +303,18 @@ class MainActivity : FlutterFragmentActivity() {
                             }
                         }
                         if (recovery.handled && recovery.status != BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
-                            if (!invalidatedInTx) {
+                            if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.CLEANED_COMMITTED && !invalidatedInTx) {
                                 try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
                                 try { clearV11SyncArtifactsForRestore(appContext, appFilesDir, appCacheDir) } catch (_: Throwable) {}
                                 clearImportHistoryArtifactsForRestore(appFilesDir)
                             }
                             try { appContext.deleteDatabase(LibrarySearchIndexDb.DB_NAME) } catch (_: Exception) {}
                         } else if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
-                            // 回滚未完成时不误清 V11 凭据，仅经 processLock 失效 WAL 镜像防读到脏缓存
+                            // Incomplete rollback keeps device-local state and invalidates the WAL cache.
+                            try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
+                        }
+                        if (recovery.status == BackupArchiveEngine.TxRecoveryStatus.ROLLED_BACK) {
+                            // Newer recovery engines can omit the commit callback during rollback.
                             try { LibraryStateDb.clearAllForContext(appContext) } catch (_: Throwable) {}
                         }
                         recovery

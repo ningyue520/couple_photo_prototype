@@ -15,6 +15,7 @@ import '../services/album_library_store.dart';
 import '../services/backup_archive_service.dart';
 import '../services/diagnostic_log_service.dart';
 import '../services/duplicate_photo_merge_service.dart';
+import '../services/background_import_coordinator.dart';
 import '../services/import_report_history_store.dart';
 import '../services/media_import_service.dart';
 import '../services/memory_interaction_store.dart';
@@ -374,15 +375,15 @@ class _GallerySettingsSheetContentState
 
   Future<({bool confirmed, String? passphrase, bool includeVault})?>
   _showBackupExportDialog({
-    required bool vaultInitialized,
+    required VaultStore? exportVault,
   }) {
     return showDialog<({bool confirmed, String? passphrase, bool includeVault})>(
       context: context,
       builder: (dCtx) => _BackupExportDialog(
         theme: _liveTheme,
-        vaultInitialized: vaultInitialized,
+        exportVault: exportVault,
         initialEncrypt: _encryptExport,
-        initialIncludeVault: _includeVaultInExport && vaultInitialized,
+        initialIncludeVault: _includeVaultInExport && exportVault != null,
       ),
     );
   }
@@ -392,13 +393,21 @@ class _GallerySettingsSheetContentState
     V3HapticsBridge.trigger('light_tap');
 
     final vaultStore = _resolveVaultStore(listen: false);
-    final vaultInitialized = vaultStore?.isInitialized == true;
+    final epoch = vaultStore?.sessionEpoch;
+    bool canExportVault() =>
+        mounted &&
+        vaultStore != null &&
+        identical(_resolveVaultStore(listen: false), vaultStore) &&
+        vaultStore.isInitialized &&
+        vaultStore.isPrimaryMode &&
+        vaultStore.sessionEpoch == epoch;
     final decision = await _showBackupExportDialog(
-      vaultInitialized: vaultInitialized,
+      exportVault: canExportVault() ? vaultStore : null,
     );
     if (decision == null || !decision.confirmed || !mounted) return;
 
-    final includeVault = decision.includeVault && vaultInitialized;
+    final includeVault = decision.includeVault;
+    if (includeVault && !canExportVault()) return;
     final passphrase = decision.passphrase;
     final needPassphrase = passphrase != null && passphrase.isNotEmpty;
     if (mounted) {
@@ -417,6 +426,9 @@ class _GallerySettingsSheetContentState
           await widget.libraryStore.flushChanges();
           await widget.interactionStore.flushForBackupOrThrow();
           await widget.ritualsStore?.flushChanges();
+          if (includeVault && !canExportVault()) {
+            return const BackupExportResult(status: BackupOpStatus.cancelled);
+          }
           return widget.backupService.exportBackup(
             passphrase: passphrase,
             includeVault: includeVault,
@@ -720,6 +732,30 @@ class _GallerySettingsSheetContentState
     String progressLabel = '正在原子恢复画廊…',
     required String successMessage,
   }) async {
+    final coordinator = BackgroundImportCoordinator.instance;
+    if (!coordinator.tryBeginLibraryRestore()) {
+      await onFreezeFailure?.call();
+      _showToast('正在导入照片或恢复图库，请稍后再试', icon: Icons.info_outline);
+      return;
+    }
+    try {
+      await _restoreWhileImportsPaused(
+        action: action,
+        onFreezeFailure: onFreezeFailure,
+        progressLabel: progressLabel,
+        successMessage: successMessage,
+      );
+    } finally {
+      coordinator.endLibraryRestore();
+    }
+  }
+
+  Future<void> _restoreWhileImportsPaused({
+    required Future<BackupRestoreResult> Function() action,
+    required Future<Object?> Function()? onFreezeFailure,
+    required String progressLabel,
+    required String successMessage,
+  }) async {
     final vaultStore = _resolveVaultStore(listen: false);
     // 项 2（排他冻结强校验）：先中止在途留声录音/播放，再依次冻结三套 Store（含 RitualsStore）；
     // 任一冻结失败即刻中止恢复，finally 严格逆序释放本次已成功获得的冻结，待原生冻结完全释放后再并发热重载。
@@ -845,10 +881,12 @@ class _GallerySettingsSheetContentState
       return;
     }
 
+    BackgroundImportCoordinator.instance.resetForLibraryRestore();
+    widget.libraryStore.clearPendingImportFiles();
     PhotoImageProviders.clearProviderCache(clearImageCache: true);
     try {
+      await ImportReportHistoryStore.instance.resetForLibraryRestore();
       await Future.wait<void>(<Future<void>>[
-        ImportReportHistoryStore.instance.resetForLibraryRestore(),
         widget.libraryStore.reloadFromDisk(),
         widget.interactionStore.reloadFromDisk(),
         if (widget.ritualsStore != null) widget.ritualsStore!.reloadFromDisk(),

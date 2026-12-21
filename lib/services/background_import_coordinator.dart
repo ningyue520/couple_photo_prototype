@@ -319,6 +319,9 @@ class BackgroundImportCoordinator {
 
   _QueuedImportTask? _activeTask;
   bool _pumping = false;
+  bool _libraryRestoreInProgress = false;
+  int _libraryRestoreEpoch = 0;
+  int _pendingImportActions = 0;
   int _taskSeq = 0;
   int _resetGeneration = 0;
   Timer? _autoDismissTimer;
@@ -333,6 +336,52 @@ class BackgroundImportCoordinator {
   Stream<BackgroundImportState> get stateStream => _streamController.stream;
 
   bool get hasActiveOrQueuedWork => _activeTask != null || _queue.isNotEmpty;
+  bool get isLibraryRestoreInProgress => _libraryRestoreInProgress;
+  int get libraryRestoreEpoch => _libraryRestoreEpoch;
+
+  /// Excludes imports for the full restore and reload window.
+  bool tryBeginLibraryRestore() {
+    if (_libraryRestoreInProgress ||
+        _pendingImportActions != 0 ||
+        hasActiveOrQueuedWork ||
+        _pumping) {
+      return false;
+    }
+    _libraryRestoreInProgress = true;
+    _libraryRestoreEpoch++;
+    return true;
+  }
+
+  void endLibraryRestore() {
+    _libraryRestoreInProgress = false;
+  }
+
+  /// Keeps manual recovery and staging cleanup outside library replacement.
+  bool tryBeginPendingImportAction() {
+    if (_libraryRestoreInProgress) return false;
+    _pendingImportActions++;
+    return true;
+  }
+
+  void endPendingImportAction() {
+    assert(_pendingImportActions > 0);
+    if (_pendingImportActions > 0) _pendingImportActions--;
+  }
+
+  /// Call only after the replacement has committed, while the gate is held.
+  void resetForLibraryRestore() {
+    if (!_libraryRestoreInProgress ||
+        _pendingImportActions != 0 ||
+        hasActiveOrQueuedWork ||
+        _pumping) {
+      throw StateError('Library restore requires an idle import coordinator');
+    }
+    _resetGeneration++;
+    _autoDismissTimer?.cancel();
+    _autoDismissTimer = null;
+    _retryableImports.clear();
+    _emit(BackgroundImportState.idle);
+  }
 
   int retryableCountForBatch(String batchId) {
     final retry = _retryableImports[batchId];
@@ -403,6 +452,9 @@ class BackgroundImportCoordinator {
     List<int>? sourceIndices,
     int attemptId = 0,
   }) {
+    if (_libraryRestoreInProgress) {
+      throw StateError('Cannot import while a library restore is in progress');
+    }
     final cleanUris = uris
         .map((u) => u.trim())
         .where((u) => u.isNotEmpty)
@@ -484,6 +536,7 @@ class BackgroundImportCoordinator {
   /// 仅用于测试重置单例队列与定时器，防止跨用例状态污染。
   void resetForTesting() {
     _resetGeneration++;
+    _libraryRestoreInProgress = false;
     _autoDismissTimer?.cancel();
     _autoDismissTimer = null;
     _retryableImports.clear();

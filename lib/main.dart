@@ -90,7 +90,11 @@ Future<void> scanPendingImportsForStartup({
 }) async {
   final service = mediaImportService ?? MediaImportService.instance;
   final importCoordinator = coordinator ?? BackgroundImportCoordinator.instance;
-  bool stillValid() => isStillValid?.call() ?? true;
+  final restoreEpoch = importCoordinator.libraryRestoreEpoch;
+  bool stillValid() =>
+      !importCoordinator.isLibraryRestoreInProgress &&
+      importCoordinator.libraryRestoreEpoch == restoreEpoch &&
+      (isStillValid?.call() ?? true);
 
   if (!stillValid() ||
       !libraryStore.isLoaded ||

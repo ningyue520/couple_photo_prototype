@@ -1235,25 +1235,23 @@ class MediaImportService {
     bool clearSearchHistory = true,
   }) async {
     if (!dryRun && clearSearchHistory) await RecentMemorySearches.clear();
+    final Object? raw;
     try {
-      final raw = await _channel.invokeMethod<Object?>(
+      raw = await _channel.invokeMethod<Object?>(
         'purgeOrphanMedia',
         <String, dynamic>{
           'activePaths': activePaths.toList(growable: false),
           'dryRun': dryRun,
         },
       );
-      if (raw is Map) {
-        return StorageHealthReport.fromMap(raw);
-      }
-      return StorageHealthReport.empty;
     } on MissingPluginException {
       return StorageHealthReport.empty;
-    } on PlatformException {
-      return StorageHealthReport.empty;
-    } on TypeError {
-      return StorageHealthReport.empty;
     }
+    if (raw == null) return StorageHealthReport.empty;
+    if (raw is Map) {
+      return StorageHealthReport.fromMap(raw);
+    }
+    throw const FormatException('Invalid orphan cleanup result');
   }
 
   /// Lists residual pending staging files with explicit read-failure reporting.

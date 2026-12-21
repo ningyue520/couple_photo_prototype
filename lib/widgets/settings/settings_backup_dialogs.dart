@@ -6,13 +6,13 @@ part of '../gallery_settings_sheet.dart';
 class _BackupExportDialog extends StatefulWidget {
   const _BackupExportDialog({
     required this.theme,
-    required this.vaultInitialized,
+    required this.exportVault,
     required this.initialEncrypt,
     required this.initialIncludeVault,
   });
 
   final AdaptivePhotoTheme theme;
-  final bool vaultInitialized;
+  final VaultStore? exportVault;
   final bool initialEncrypt;
   final bool initialIncludeVault;
 
@@ -34,11 +34,20 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
     _passCtrl = TextEditingController();
     _confirmCtrl = TextEditingController();
     _encrypt = widget.initialEncrypt || widget.initialIncludeVault;
-    _includeVault = widget.vaultInitialized && widget.initialIncludeVault;
+    _includeVault = widget.exportVault != null && widget.initialIncludeVault;
+    widget.exportVault?.addListener(_checkVaultAccess);
+  }
+
+  void _checkVaultAccess() {
+    if (!mounted || widget.exportVault?.isPrimaryMode == true) return;
+    if (ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.of(context).pop();
+    }
   }
 
   @override
   void dispose() {
+    widget.exportVault?.removeListener(_checkVaultAccess);
     _passCtrl.dispose();
     _confirmCtrl.dispose();
     super.dispose();
@@ -146,7 +155,7 @@ class _BackupExportDialogState extends State<_BackupExportDialog> {
                     ),
                   ],
                 ),
-                if (widget.vaultInitialized) ...<Widget>[
+                if (widget.exportVault?.isPrimaryMode == true) ...<Widget>[
                   Divider(height: 12, color: theme.dividerColor),
                   Row(
                     children: <Widget>[

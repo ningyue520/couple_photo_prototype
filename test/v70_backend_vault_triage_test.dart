@@ -2490,6 +2490,8 @@ void main() {
       tester,
     ) async {
       fakeVault.initialized = true;
+      fakeVault.unlocked = true;
+      fakeVault.mode = 'primary';
       final libraryStore = AlbumLibraryStore(extractPalette: _stubPalette);
       final interactionStore = MemoryInteractionStore();
       await libraryStore.load();
@@ -2597,6 +2599,30 @@ void main() {
       expect(capturedExportArgs, isNotNull);
       expect(capturedExportArgs!['passphrase'], ' ab12 ');
       expect(capturedExportArgs!['includeVault'], isTrue);
+
+      await tester.ensureVisible(exportBtn);
+      await tester.tap(exportBtn);
+      await _pumpFrames(tester, 300);
+      expect(includeVaultSwitch, findsOneWidget);
+      fakeVault.unlocked = false;
+      fakeVault.mode = 'none';
+      await vaultStore.refreshStatus();
+      await _pumpFrames(tester, 400);
+      final exportDialog = find.byKey(const Key('backup_export_passphrase_dialog'));
+      expect(exportDialog, findsNothing);
+
+      for (final mode in ['none', 'decoy']) {
+        fakeVault.mode = mode;
+        fakeVault.unlocked = mode == 'decoy';
+        await vaultStore.refreshStatus();
+        await tester.ensureVisible(exportBtn);
+        await tester.tap(exportBtn);
+        await _pumpFrames(tester, 300);
+        expect(exportDialog, findsOneWidget);
+        expect(includeVaultSwitch, findsNothing);
+        Navigator.of(tester.element(exportDialog)).pop();
+        await _pumpFrames(tester, 400);
+      }
 
       await tester.pumpWidget(const SizedBox.shrink());
       await _pumpFrames(tester, 100);

@@ -993,17 +993,17 @@ class MediaImportController(
                 )
             } catch (t: Throwable) {
                 if (t is InterruptedException) Thread.currentThread().interrupt()
-                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo, computedSha256)
+                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo)
                 throw t
             } ?: run {
-                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo, computedSha256)
+                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo)
                 return itemError(index, "invalid_image")
             }
             return mapOf("index" to index, "record" to record)
         } catch (exception: Throwable) {
             if (exception is InterruptedException) Thread.currentThread().interrupt()
             if (committedPhoto) {
-                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo, computedSha256)
+                cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo)
             }
             val classified = ErrorClassifier.classify(exception, error)
             ErrorClassifier.DiagnosticRing.record("media_import", "import_file", classified)
@@ -1026,20 +1026,20 @@ class MediaImportController(
     private fun cleanupCommittedImportOnRecordFailure(
         finalFile: File,
         finalMotionVideo: File,
-        sha256: String?,
     ) {
-        try {
-            if (!sha256.isNullOrBlank()) {
-                MediaFingerprintAndThumbEngine.evictThumbnailForSha256(activity, sha256)
-            } else if (finalFile.isFile) {
-                MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, finalFile)
-            }
-        } catch (_: Throwable) {
+        synchronized(mediaDeletionLock) {
+            evictUnsharedThumbnail(finalFile)
+            evictWidgetThumbBestEffort(activity, finalFile.absolutePath)
+            finalFile.delete()
+            MotionPhotoParser.companionTempFile(finalFile).delete()
+            finalMotionVideo.delete()
         }
-        evictWidgetThumbBestEffort(activity, finalFile.absolutePath)
-        finalFile.delete()
-        MotionPhotoParser.companionTempFile(finalFile).delete()
-        finalMotionVideo.delete()
+    }
+
+    private fun evictUnsharedThumbnail(file: File, siblings: Array<File>? = photosDir.listFiles()) {
+        if (canEvictContentThumbnail(file, siblings, MediaFingerprintMath::computeSha256)) {
+            MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, file)
+        }
     }
 
     /**
@@ -1965,7 +1965,7 @@ class MediaImportController(
                         val fileBytes = file.length().coerceAtLeast(0L)
                         val isPhotoDirFile = file.parentFile == photosDir.canonicalFile
                         if (isPhotoDirFile && !file.name.endsWith(".motion.mp4")) {
-                            MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, file)
+                            evictUnsharedThumbnail(file)
                             evictWidgetThumbBestEffort(activity, file.absolutePath)
                         }
                         val removed = file.delete()
@@ -2275,21 +2275,14 @@ class MediaImportController(
         synchronized(journalLock) {
             val entries = journalDir.listFiles()
                 ?: throw java.io.IOException("Cannot verify pending imports before orphan cleanup")
-            entries.filter { it.extension == "tmp" }.forEach {
-                protectedOpPrefixes.add(it.nameWithoutExtension)
+            if (entries.any { it.extension == "tmp" }) {
+                throw java.io.IOException("Cannot verify temporary import journal before orphan cleanup")
             }
-            entries.filter { it.isFile && it.extension == "json" }.forEach { jFile ->
+            entries.filter { it.extension == "json" }.forEach { jFile ->
                 val opId = jFile.nameWithoutExtension
                 protectedOpPrefixes.add(opId)
-                val json = readJournal(opId) ?: return@forEach
-                val items = json.optJSONArray("items") ?: return@forEach
-                for (i in 0 until items.length()) {
-                    val rec = items.optJSONObject(i)?.optJSONObject("record") ?: continue
-                    rec.optString("path", "").substringAfterLast('/').substringAfterLast('\\')
-                        .takeIf { it.isNotEmpty() }?.let(protectedPhotoNames::add)
-                    rec.optString("motionVideoPath", "").substringAfterLast('/').substringAfterLast('\\')
-                        .takeIf { it.isNotEmpty() }?.let(protectedPhotoNames::add)
-                }
+                val journal = readJournal(opId)?.let(::jsonToMap)
+                protectedPhotoNames.addAll(importJournalProtectedNames(opId, journal))
             }
         }
 
@@ -2302,7 +2295,10 @@ class MediaImportController(
         var reclaimedBytes = 0L
 
         if (scanPhotos) {
-            photosDir.listFiles()?.forEach { file ->
+            val files = photosDir.listFiles() ?: throw java.io.IOException("Cannot enumerate media")
+            // The deletion lock keeps this snapshot stable. Avoid rescanning the directory per orphan.
+            val bySize by lazy { files.groupBy { it.length() } }
+            files.forEach { file ->
                 if (!file.isFile) return@forEach
                 val name = file.name
                 if (isTempMediaFile(name) || name.endsWith(".tmp") || name.startsWith(".")) return@forEach
@@ -2316,7 +2312,7 @@ class MediaImportController(
                 orphanBytes += size
                 if (!dryRun) {
                     if (!name.endsWith(".motion.mp4")) {
-                        MediaFingerprintAndThumbEngine.evictThumbnailForFile(activity, file)
+                        evictUnsharedThumbnail(file, bySize[size]?.toTypedArray())
                         evictWidgetThumbBestEffort(activity, file.absolutePath)
                     }
                     if (file.delete()) {

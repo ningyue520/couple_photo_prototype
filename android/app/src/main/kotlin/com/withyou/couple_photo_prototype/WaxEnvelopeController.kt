@@ -38,7 +38,6 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -1129,7 +1128,6 @@ class WaxEnvelopeController(
                 val zipUnderlying: OutputStream = encOut ?: fos
                 val zos = ZipOutputStream(BufferedOutputStream(NonClosingOutputStream(zipUnderlying), COPY_BUF_SIZE))
                 try {
-                    zos.setLevel(Deflater.NO_COMPRESSION)
 
                     // 1. 写入照片（统一强制 .photo 扩展名，彻底杜绝 .jpg/.tmp 污染）
                     for ((idx, src) in plannedPhotos.withIndex()) {
@@ -1277,7 +1275,6 @@ class WaxEnvelopeController(
                     }
 
                     // 4. 写入业务 JSON 与 manifest.json
-                    zos.setLevel(Deflater.DEFAULT_COMPRESSION)
                     writeBytesToZip(zos, "album_payload.json", albumPayloadJson.toByteArray(StandardCharsets.UTF_8))
                     if (whispersJson.isNotEmpty()) {
                         writeBytesToZip(zos, "whispers.json", whispersJson.toByteArray(StandardCharsets.UTF_8))
@@ -1481,7 +1478,6 @@ class WaxEnvelopeController(
                 val zipUnderlying: OutputStream = encOut ?: fos
                 val zos = ZipOutputStream(BufferedOutputStream(NonClosingOutputStream(zipUnderlying), COPY_BUF_SIZE))
                 try {
-                    zos.setLevel(Deflater.NO_COMPRESSION)
 
                     for ((idx, src) in plannedPhotos.withIndex()) {
                         val stagedPhoto = stagePublicFileShortLocked(src.file, workTempDir)
@@ -1524,7 +1520,6 @@ class WaxEnvelopeController(
                         }
                     }
 
-                    zos.setLevel(Deflater.DEFAULT_COMPRESSION)
                     writeBytesToZip(zos, "capsule_payload.json", normalizedCapsuleJson.toByteArray(StandardCharsets.UTF_8))
 
                     val manifestCover = WaxEnvelopeCrypto.sanitizeCoverMeta(

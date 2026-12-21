@@ -378,6 +378,37 @@ void main() {
       },
     );
 
+    test('E: late staging scan cannot repopulate a restored library', () async {
+      messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+        if (call.method == 'readDetailed') return {'ok': true, 'exists': false};
+        return true;
+      });
+      final library = AlbumLibraryStore(useDetailedStorage: true);
+      final coordinator = BackgroundImportCoordinator.forTesting();
+      addTearDown(library.dispose);
+      addTearDown(coordinator.dispose);
+      await library.load();
+      var crossedRestore = false;
+      messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
+        if (call.method == 'listPendingImports') return {'batches': []};
+        if (call.method == 'getPendingImportFiles') {
+          expect(coordinator.tryBeginLibraryRestore(), isTrue);
+          coordinator.resetForLibraryRestore();
+          library.clearPendingImportFiles();
+          coordinator.endLibraryRestore();
+          crossedRestore = true;
+          return ['/cache/old_library.part'];
+        }
+        return null;
+      });
+      await scanPendingImportsForStartup(
+        libraryStore: library,
+        coordinator: coordinator,
+      );
+      expect(crossedRestore, isTrue);
+      expect(library.pendingImportBannerNotifier.value.hasPendingWork, isFalse);
+    });
+
     test(
       'A3-1: startup scan suppressed by concurrent import automatically rescans once import finishes',
       () async {

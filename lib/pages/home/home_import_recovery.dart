@@ -286,6 +286,15 @@ extension _HomeImportRecovery on _HomeShellPageState {
       return;
     }
 
+    if (!coordinator.tryBeginPendingImportAction()) {
+      GlassToast.show(
+        context,
+        '图库恢复中，请稍后重试',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     _pendingImportActionBusy[this] = true;
     var concurrentImportObserved = coordinator.hasActiveOrQueuedWork;
     void onCoordinatorChanged() {
@@ -755,6 +764,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
     } finally {
       coordinator.stateListenable.removeListener(onCoordinatorChanged);
       _pendingImportActionBusy[this] = false;
+      coordinator.endPendingImportAction();
     }
   }
 
@@ -778,6 +788,15 @@ extension _HomeImportRecovery on _HomeShellPageState {
       return;
     }
 
+    if (!coordinator.tryBeginPendingImportAction()) {
+      GlassToast.show(
+        context,
+        '图库恢复中，请稍后重试',
+        theme: theme,
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
     _pendingImportActionBusy[this] = true;
     var concurrentImportObserved = coordinator.hasActiveOrQueuedWork;
     void onCoordinatorChanged() {
@@ -853,6 +872,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
     } finally {
       coordinator.stateListenable.removeListener(onCoordinatorChanged);
       _pendingImportActionBusy[this] = false;
+      coordinator.endPendingImportAction();
     }
   }
 }

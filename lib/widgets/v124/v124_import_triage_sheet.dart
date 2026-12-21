@@ -220,6 +220,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       _batches = const <ImportTriageBatch>[];
     });
     if (!GuestShowcaseLockController.instance.locked) {
+      unawaited(_history.load());
       unawaited(_reloadBatches());
     }
   }
@@ -262,7 +263,13 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       final canonical = space.mergeEngine.resolveCanonicalPhotoId(photo.id);
       final record = space.mergeEngine.photoForMedia(canonical);
       if (record != null &&
-          (record.isTrashed || !record.isVisibleTo(space.myMemberId))) {
+          (record.isTrashed ||
+              record.layer == SpaceIsolationLayer.surpriseDraft ||
+              space.mergeEngine
+                      .albumForMedia(record.albumId)
+                      ?.isSealedSurprise ==
+                  true ||
+              !record.isVisibleTo(space.myMemberId))) {
         return false;
       }
     }
@@ -811,8 +818,13 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     }
     return _history.reports
         .where((report) {
-          if (report.targetAlbumId != 'legacy' &&
-              library.albumById(report.targetAlbumId) == null) {
+          final albumId = report.targetAlbumId;
+          if (albumId == 'legacy' && report.photoIds.isEmpty) return false;
+          if (albumId != 'legacy' && library.albumById(albumId) == null) {
+            return false;
+          }
+          if (space?.mergeEngine.albumForMedia(albumId)?.isSealedSurprise ==
+              true) {
             return false;
           }
           if (report.photoIds.length != report.imported + report.skipped) {
@@ -928,6 +940,23 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     }
     if (_history.reports.isNotEmpty || _history.loadFailed) return null;
     if (summary == null) return null;
+    final summaryAlbumId = summary.targetAlbumId;
+    if (!widget.libraryStore.isLoaded ||
+        widget.libraryStore.loadFailed ||
+        widget.libraryStore.isStorageFrozen ||
+        widget.libraryStore.albumById(summaryAlbumId) == null ||
+        (widget.coupleSpaceStore != null &&
+            (!widget.coupleSpaceStore!.isLoaded ||
+                widget.coupleSpaceStore!.loadFailed ||
+                widget.coupleSpaceStore!.isStorageFrozen ||
+                widget.coupleSpaceStore!.isCurrentDeviceRevoked ||
+                widget.coupleSpaceStore!.isAuthorizationUnverified)) ||
+        widget.coupleSpaceStore?.mergeEngine
+                .albumForMedia(summaryAlbumId)
+                ?.isSealedSurprise ==
+            true) {
+      return null;
+    }
     final unknownCount =
         (summary.totalRequested - summary.succeededCount - summary.failedCount)
             .clamp(0, summary.totalRequested);
