@@ -17,7 +17,6 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
-import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
@@ -345,7 +344,11 @@ internal object BackupArchiveEngine {
     const val VAULT_MEDIA_PRIMARY_PREFIX = BackupArchivePolicy.VAULT_MEDIA_PRIMARY_PREFIX
     const val VAULT_MEDIA_DECOY_PREFIX = BackupArchivePolicy.VAULT_MEDIA_DECOY_PREFIX
     const val RESTORE_TX_FILE_NAME = "restore_tx.json"
+    const val RESTORE_TX_PROGRESS_FILE_NAME = ".restore_tx_cleanup_state.json"
     const val RESTORE_RB_TMP_DIR_NAME = ".restore_rb_tmp"
+    const val TX_IMPORT_QUARANTINE_DIR_NAME = ".tx_import_artifacts"
+    const val CODE_COMMITTED_CLEANUP_PENDING = "committed_cleanup_pending"
+    const val CODE_ROLLED_BACK_CLEANUP_PENDING = "rolled_back_cleanup_pending"
 
     const val TX_PHASE_PREPARE = "PREPARE"
     const val TX_PHASE_SWAP_FILES = "SWAP_FILES"
@@ -355,7 +358,9 @@ internal object BackupArchiveEngine {
     enum class TxRecoveryStatus {
         NO_TX,
         CLEANED_COMMITTED,
+        COMMITTED_CLEANUP_PENDING,
         ROLLED_BACK,
+        ROLLED_BACK_CLEANUP_PENDING,
         ROLLBACK_INCOMPLETE,
     }
 
@@ -365,11 +370,34 @@ internal object BackupArchiveEngine {
         val failedItems: List<String> = emptyList(),
         val missingRollbackItems: List<String> = emptyList(),
         val replacedVault: Boolean = false,
+        val walInvalidated: Boolean = false,
+        val vaultNotified: Boolean = false,
+        val txFileRemaining: Boolean = false,
     ) {
         val handled: Boolean get() = status != TxRecoveryStatus.NO_TX
         val completedCleanly: Boolean
-            get() = status == TxRecoveryStatus.CLEANED_COMMITTED || status == TxRecoveryStatus.ROLLED_BACK
+            get() = (status == TxRecoveryStatus.CLEANED_COMMITTED || status == TxRecoveryStatus.ROLLED_BACK) &&
+                !txFileRemaining
+        val isCommitted: Boolean
+            get() = status == TxRecoveryStatus.CLEANED_COMMITTED ||
+                status == TxRecoveryStatus.COMMITTED_CLEANUP_PENDING
+        val isRolledBack: Boolean
+            get() = status == TxRecoveryStatus.ROLLED_BACK ||
+                status == TxRecoveryStatus.ROLLED_BACK_CLEANUP_PENDING
+        val cleanupPending: Boolean
+            get() = status == TxRecoveryStatus.COMMITTED_CLEANUP_PENDING ||
+                status == TxRecoveryStatus.ROLLED_BACK_CLEANUP_PENDING
     }
+
+    private data class PendingImportEntry(
+        val relPath: String,
+        val kind: String,
+        val size: Long? = null,
+        val sha256: String? = null,
+    )
+
+    private val IMPORT_ARTIFACT_BASES = listOf("import_report_history.json", "import_triage_state.json")
+    private const val MEDIA_IMPORTS_DIR_NAME = "media_imports"
 
     private const val IO_BUFFER_SIZE = 32 * 1024
     internal const val MAX_ARCHIVE_ENTRIES = 250_000
@@ -931,8 +959,9 @@ internal object BackupArchiveEngine {
                     vaultFiles?.primaryStateBytes, vaultFiles?.decoyStateBytes).sumOf { it.size.toLong() })
         val zos = migrationProgress?.output(buffered) ?: ZipOutputStream(buffered)
         try {
-            // JSON 文本条目使用默认压缩，已压缩的媒体/音频/密文条目切 NO_COMPRESSION 节省 CPU 与耗时
-            zos.setLevel(Deflater.DEFAULT_COMPRESSION)
+            // Keep ZipOutputStream at its default compression level across all entries:
+            // switching setLevel() after closeEntry() triggers an Android ART/libcore zlib
+            // deflateParams bug that corrupts the next entry with "invalid distance too far back".
             if (libraryBytes != null) {
                 recordedFiles.add(writeBytesEntry(zos, ENTRY_LIBRARY, libraryBytes))
                 processed++
@@ -954,7 +983,6 @@ internal object BackupArchiveEngine {
                 onProgress(processed, totalUnits)
             }
 
-            zos.setLevel(Deflater.NO_COMPRESSION)
             if (vaultFiles?.primaryStateBytes != null) {
                 recordedFiles.add(writeBytesEntry(zos, ENTRY_VAULT_STATE_PRIMARY, vaultFiles.primaryStateBytes))
                 processed++
@@ -1000,7 +1028,6 @@ internal object BackupArchiveEngine {
                 onProgress(processed, totalUnits)
             }
 
-            zos.setLevel(Deflater.DEFAULT_COMPRESSION)
             val manifest = JSONObject().apply {
                 put("schemaVersion", SCHEMA_VERSION)
                 put("exportedAtMs", exportedAtMs)
@@ -1895,9 +1922,11 @@ internal object BackupArchiveEngine {
         simulateCrashAfterRolledBackMarker: Boolean = false,
         voiceValidator: (File) -> Boolean = ::isReadableVoiceFile,
         onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
         archiveInput: InputStream? = null,
         migrationProgress: LanMigrationProgress? = null,
-    ) {
+        cleanupFailureHook: ((String) -> Boolean)? = null,
+    ): TxRecoveryResult {
         // 先复用全量包体、白名单路径、manifest 与空间校验。
         if (archiveInput == null) inspectArchive(
             archiveFile = requireNotNull(archiveFile),
@@ -2162,8 +2191,12 @@ internal object BackupArchiveEngine {
             val effectiveReplaceVault = replaceLocalVault && sandboxHasVault
 
             // 最终两阶段事务日志切换：先排空写盘队列再拿独占锁，WAL 失效与暗室重置严格同步在独占写锁内部完成
+            var commitOutcome = TxRecoveryResult(
+                status = TxRecoveryStatus.CLEANED_COMMITTED,
+                replacedVault = effectiveReplaceVault,
+            )
             runExclusiveSwap {
-                performAtomicSwapWithTxLog(
+                commitOutcome = performAtomicSwapWithTxLog(
                     filesDir = filesDir,
                     sandboxDir = sandboxDir,
                     rollbackDir = rollbackDir,
@@ -2175,45 +2208,90 @@ internal object BackupArchiveEngine {
                     simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
                     onVaultReplaced = onVaultReplaced,
                     onInvalidateStateWal = onInvalidateStateWal,
+                    onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                    cleanupFailureHook = cleanupFailureHook,
                 )
             }
 
             onProgress(100, 100)
+            return commitOutcome
         } finally {
             sandboxDir.deleteRecursively()
         }
     }
 
     /**
+     * 检查当前 `filesDir` 是否存在尚未彻底终结清理的恢复事务日志。
+     * 供宿主冷启动、恢复入口或后台导入写作写入门禁边界判断。
+     */
+    fun hasPendingRestoreTransaction(filesDir: File): Boolean =
+        File(filesDir, RESTORE_TX_FILE_NAME).isFile
+
+    /**
+     * 读取当前残留恢复事务的阶段名（`PREPARE`/`SWAP_FILES`/`COMMITTED`/`ROLLED_BACK`），不存在或损坏时返回 null。
+     */
+    fun inspectPendingRestorePhase(filesDir: File): String? {
+        val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
+        if (!txFile.isFile) return null
+        return try {
+            JSONObject(txFile.readText(StandardCharsets.UTF_8)).optString("phase", "").trim().ifEmpty { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * 冷启动事务自愈（兼容 Boolean 返回值）：内部直接收敛至 [recoverIncompleteRestoreDetailed]。
-     * 返回 true 表示存在活跃事务并已完整收敛（`CLEANED_COMMITTED` 或 `ROLLED_BACK`）。
+     * 仅在存在活跃事务并已**完全**收敛且删除事务日志（`CLEANED_COMMITTED` 或 `ROLLED_BACK` 且 `!txFileRemaining`）时返回 true。
      */
     fun recoverIncompleteRestoreIfNeeded(filesDir: File): Boolean =
         recoverIncompleteRestoreDetailed(filesDir).completedCleanly
 
     /**
-     * 完整版冷启动事务自愈（与即时回滚共享同一套幂等恢复函数 [executeTxRollback]）：
-     * - `COMMITTED` / `ROLLED_BACK`：线上数据已处于最终一致态，仅补做回滚仓、暂存区与事务日志清理；
-     * - `PREPARE`：仅从回滚仓以同分区暂存副本恢复已搬入的项，严禁删除未搬走的线上原文件；
-     * - `SWAP_FILES`：绝不移动消耗回滚源，校验 `backedUpItems` 回滚源完整性后逐项以同分区暂存副本替换线上目标；
-     *   仅删除切换前本来就不存在的线上半成品；全部确认成功后先原子记录 `ROLLED_BACK`，再清理回滚仓与事务日志；
-     * - 旧版 `SWAP_FILES` 日志若缺失预期回滚源，保留现有线上目标与剩余回滚仓，返回 `ROLLBACK_INCOMPLETE`。
+     * 完整版冷启动事务自愈（与即时回滚/提交终态清理共享同一套幂等函数）：
+     * - `COMMITTED`：新图库已提交落盘，绝不回滚；按事务隔离仓/已捕获旧清单清理旧导入产物，
+     *   独立执行缓存失效与暗室通知，并清理回滚仓与事务日志；任一步失败均返回 `COMMITTED_CLEANUP_PENDING`
+     *   （`completedCleanly=false`）且落盘已捕获状态，后续重试绝不误删新图库写入的导入记录；
+     * - `ROLLED_BACK`：原图库已完整恢复，仅失效非破坏性缓存并清理回滚仓与事务日志；清理失败返回 `ROLLED_BACK_CLEANUP_PENDING`；
+     * - `PREPARE`：仅从回滚仓与隔离仓以同分区暂存副本恢复已搬入的项，严禁删除未搬走的线上原文件；
+     * - `SWAP_FILES`：绝不移动消耗回滚源，校验 `backedUpItems` 与 `quarantinedImportItems` 完整性后逐项以同分区暂存副本替换线上目标；
+     *   全部确认成功后先原子记录 `ROLLED_BACK`，再清理回滚仓与事务日志；
+     * - 缺失预期回滚源或回滚写入失败时，保留现有线上目标与剩余回滚仓，返回 `ROLLBACK_INCOMPLETE`。
      */
     fun recoverIncompleteRestoreDetailed(
         filesDir: File,
         rollbackItemFailureHook: ((String) -> Boolean)? = null,
         simulateCrashAfterRolledBackMarker: Boolean = false,
         onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
+        onVaultReplaced: () -> Unit = {},
+        cleanupFailureHook: ((String) -> Boolean)? = null,
     ): TxRecoveryResult {
         val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
+        val sidecarFile = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
         if (!txFile.isFile) {
+            if (sidecarFile.exists()) {
+                try { sidecarFile.delete() } catch (_: Throwable) {}
+            }
             return TxRecoveryResult(TxRecoveryStatus.NO_TX)
         }
         val tx = try {
             JSONObject(txFile.readText(StandardCharsets.UTF_8))
         } catch (_: Exception) {
-            txFile.delete()
-            return TxRecoveryResult(TxRecoveryStatus.NO_TX)
+            val deleted = deleteSingleTargetChecked(txFile, RESTORE_TX_FILE_NAME, cleanupFailureHook)
+            if (sidecarFile.exists()) {
+                try { sidecarFile.delete() } catch (_: Throwable) {}
+            }
+            return if (deleted) {
+                TxRecoveryResult(TxRecoveryStatus.NO_TX)
+            } else {
+                TxRecoveryResult(
+                    status = TxRecoveryStatus.ROLLBACK_INCOMPLETE,
+                    errorCode = ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
+                    failedItems = listOf(RESTORE_TX_FILE_NAME),
+                    txFileRemaining = txFile.exists(),
+                )
+            }
         }
         return executeTxRollback(
             filesDir = filesDir,
@@ -2222,6 +2300,617 @@ internal object BackupArchiveEngine {
             rollbackItemFailureHook = rollbackItemFailureHook,
             simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
             onInvalidateStateWal = onInvalidateStateWal,
+            onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+            onVaultReplaced = onVaultReplaced,
+            cleanupFailureHook = cleanupFailureHook,
+        )
+    }
+
+    internal fun isLocalImportArtifactTopLevelName(name: String): Boolean {
+        if (name == MEDIA_IMPORTS_DIR_NAME) return true
+        for (base in IMPORT_ARTIFACT_BASES) {
+            if (name == base || name == "$base.bak" || name == "$base.tmp") return true
+            if (name.startsWith("$base.") && (name.endsWith(".bak") || name.endsWith(".tmp"))) return true
+        }
+        return false
+    }
+
+    private fun isSafePendingImportRelPath(relPath: String): Boolean {
+        if (relPath.isEmpty() || relPath.contains("..") || relPath.contains('\\') || relPath.startsWith('/')) {
+            return false
+        }
+        if (!relPath.contains('/')) {
+            return relPath != MEDIA_IMPORTS_DIR_NAME && isLocalImportArtifactTopLevelName(relPath)
+        }
+        if (!relPath.startsWith("$MEDIA_IMPORTS_DIR_NAME/")) return false
+        val child = relPath.substring(MEDIA_IMPORTS_DIR_NAME.length + 1)
+        return child.isNotEmpty() && !child.contains('/') && child != "." && child != ".."
+    }
+
+    private fun listDirChecked(
+        dir: File,
+        hookLabel: String,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ): Array<File>? {
+        if (cleanupFailureHook?.invoke("list:$hookLabel") == true) {
+            return null
+        }
+        return try {
+            dir.listFiles()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun deleteSingleTargetChecked(
+        target: File,
+        hookLabel: String,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ): Boolean {
+        if (cleanupFailureHook?.invoke("delete:$hookLabel") == true) {
+            return false
+        }
+        if (!target.exists()) return true
+        val deleted = try {
+            target.delete()
+        } catch (_: Throwable) {
+            false
+        }
+        return deleted && !target.exists()
+    }
+
+    private fun deleteTreeChecked(
+        target: File,
+        hookLabel: String,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ): Boolean {
+        if (cleanupFailureHook?.invoke("delete:$hookLabel") == true) {
+            return false
+        }
+        if (!target.exists()) return true
+        if (target.isDirectory) {
+            val children = listDirChecked(target, hookLabel, cleanupFailureHook) ?: return false
+            var allChildrenDeleted = true
+            for (child in children) {
+                if (!deleteTreeChecked(child, "$hookLabel/${child.name}", cleanupFailureHook)) {
+                    allChildrenDeleted = false
+                }
+            }
+            if (!allChildrenDeleted) return false
+        }
+        val deleted = try {
+            target.delete()
+        } catch (_: Throwable) {
+            false
+        }
+        return deleted && !target.exists()
+    }
+
+    private fun sha256FileOrNull(file: File): String? {
+        if (!file.isFile) return null
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(IO_BUFFER_SIZE)
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                }
+            }
+            toHex(digest.digest())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun parsePendingImportEntries(arr: JSONArray?): MutableList<PendingImportEntry> {
+        val result = mutableListOf<PendingImportEntry>()
+        if (arr == null) return result
+        val seen = LinkedHashSet<String>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i)
+            if (obj != null) {
+                val relPath = obj.optString("path", "").trim()
+                if (!isSafePendingImportRelPath(relPath) || !seen.add(relPath)) continue
+                val kind = obj.optString("kind", "file").trim().ifEmpty { "file" }
+                val size = if (obj.has("size") && !obj.isNull("size")) obj.optLong("size", -1L).takeIf { it >= 0L } else null
+                val sha = obj.optString("sha256", "").trim().ifEmpty { null }
+                result.add(PendingImportEntry(relPath = relPath, kind = kind, size = size, sha256 = sha))
+            } else {
+                val relPath = arr.optString(i, "").trim()
+                if (!isSafePendingImportRelPath(relPath) || !seen.add(relPath)) continue
+                result.add(PendingImportEntry(relPath = relPath, kind = "file"))
+            }
+        }
+        return result
+    }
+
+    private fun encodePendingImportEntries(entries: List<PendingImportEntry>): JSONArray = JSONArray().apply {
+        for (entry in entries) {
+            put(
+                JSONObject().apply {
+                    put("path", entry.relPath)
+                    put("kind", entry.kind)
+                    if (entry.size != null) put("size", entry.size)
+                    if (!entry.sha256.isNullOrBlank()) put("sha256", entry.sha256)
+                },
+            )
+        }
+    }
+
+    private fun readMatchingSidecarProgress(
+        filesDir: File,
+        sessionId: String,
+        phase: String,
+        rollbackPath: String,
+    ): JSONObject? {
+        val sidecar = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
+        if (!sidecar.isFile) return null
+        return try {
+            val obj = JSONObject(sidecar.readText(StandardCharsets.UTF_8))
+            if (obj.optString("sessionId", "").trim() == sessionId &&
+                obj.optString("phase", "").trim() == phase &&
+                obj.optString("rollbackDir", "").trim() == rollbackPath
+            ) {
+                obj
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun writeSidecarProgressAtomic(filesDir: File, progressObj: JSONObject): Boolean {
+        val sidecar = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
+        val tmp = File(filesDir, "$RESTORE_TX_PROGRESS_FILE_NAME.tmp")
+        return try {
+            writeTextSynced(tmp, progressObj.toString())
+            if (!atomicRenameFile(tmp, sidecar)) {
+                try { tmp.delete() } catch (_: Throwable) {}
+                false
+            } else {
+                true
+            }
+        } catch (_: Throwable) {
+            try { tmp.delete() } catch (_: Throwable) {}
+            false
+        }
+    }
+
+    /**
+     * 兼容内部清理入口：按事务隔离路径清理旧库导入产物（仅在已提交事务首次捕获时使用）。
+     */
+    internal fun clearLocalImportArtifactsAfterCommit(
+        filesDir: File,
+        cleanupFailureHook: ((String) -> Boolean)? = null,
+    ): Boolean {
+        val failed = mutableListOf<String>()
+        val pending = mutableListOf<PendingImportEntry>()
+        val captured = captureAndCleanLegacyImportArtifacts(
+            filesDir = filesDir,
+            pendingOut = pending,
+            failedOut = failed,
+            cleanupFailureHook = cleanupFailureHook,
+        )
+        return captured && pending.isEmpty() && failed.isEmpty()
+    }
+
+    private fun captureAndCleanLegacyImportArtifacts(
+        filesDir: File,
+        pendingOut: MutableList<PendingImportEntry>,
+        failedOut: MutableList<String>,
+        cleanupFailureHook: ((String) -> Boolean)?,
+    ): Boolean {
+        var enumerationFailed = false
+        val listedRoot = listDirChecked(filesDir, "filesDir", cleanupFailureHook)
+        if (listedRoot == null) {
+            enumerationFailed = true
+            failedOut.add("list:filesDir")
+        }
+
+        val topLevelNames = LinkedHashSet<String>()
+        for (base in IMPORT_ARTIFACT_BASES) {
+            topLevelNames.add(base)
+            topLevelNames.add("$base.bak")
+            topLevelNames.add("$base.tmp")
+        }
+        listedRoot?.forEach { candidate ->
+            if (candidate.name != MEDIA_IMPORTS_DIR_NAME && isLocalImportArtifactTopLevelName(candidate.name)) {
+                topLevelNames.add(candidate.name)
+            }
+        }
+
+        for (name in topLevelNames) {
+            val target = File(filesDir, name)
+            if (!target.exists()) continue
+            val isDir = target.isDirectory
+            val deleted = deleteSingleTargetChecked(target, name, cleanupFailureHook)
+            if (!deleted && target.exists()) {
+                failedOut.add(name)
+                if (isDir) {
+                    pendingOut.add(PendingImportEntry(relPath = name, kind = "dir"))
+                } else {
+                    pendingOut.add(
+                        PendingImportEntry(
+                            relPath = name,
+                            kind = "file",
+                            size = target.length(),
+                            sha256 = sha256FileOrNull(target),
+                        ),
+                    )
+                }
+            }
+        }
+
+        val mediaImportsDir = File(filesDir, MEDIA_IMPORTS_DIR_NAME)
+        if (mediaImportsDir.isDirectory) {
+            val entries = listDirChecked(mediaImportsDir, MEDIA_IMPORTS_DIR_NAME, cleanupFailureHook)
+            if (entries == null) {
+                enumerationFailed = true
+                failedOut.add("list:$MEDIA_IMPORTS_DIR_NAME")
+            } else {
+                for (entry in entries) {
+                    val relPath = "$MEDIA_IMPORTS_DIR_NAME/${entry.name}"
+                    val isDir = entry.isDirectory
+                    val deleted = deleteTreeChecked(entry, relPath, cleanupFailureHook)
+                    if (!deleted && entry.exists()) {
+                        failedOut.add(relPath)
+                        if (isDir) {
+                            pendingOut.add(PendingImportEntry(relPath = relPath, kind = "dir"))
+                        } else {
+                            pendingOut.add(
+                                PendingImportEntry(
+                                    relPath = relPath,
+                                    kind = "file",
+                                    size = entry.length(),
+                                    sha256 = sha256FileOrNull(entry),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        return !enumerationFailed
+    }
+
+    /**
+     * 统一幂等已提交终态清理引擎（供正常提交与冷启动自愈共用，零分叉）：
+     * - 绝不回滚已提交的新图库；
+     * - 按事务专属隔离仓与已捕获清单清理旧导入产物，绝不重删新图库写入的记录；
+     * - 清理异常绝不跳过缓存失效；
+     * - 任一步清理或删除事务日志失败均返回 `COMMITTED_CLEANUP_PENDING`（`completedCleanly=false`）且可安全重试。
+     */
+    private fun finalizeCommittedTx(
+        filesDir: File,
+        txFile: File,
+        tx: JSONObject,
+        onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
+        onVaultReplaced: () -> Unit = {},
+        cleanupFailureHook: ((String) -> Boolean)? = null,
+    ): TxRecoveryResult {
+        val sessionId = tx.optString("sessionId", "").trim()
+        val rollbackPath = tx.optString("rollbackDir", "").trim()
+        val rollbackDir = if (rollbackPath.isNotEmpty()) File(rollbackPath) else null
+        val replaceVault = jsonOptBoolean(tx, "replaceVault", false)
+        val touchedItems = parseStringArray(tx.optJSONArray("touchedItems")).filter(::isAllowedTxManagedItem)
+        val backedUpItems = parseStringArray(tx.optJSONArray("backedUpItems")).filter(::isAllowedTxManagedItem)
+        val quarantinedImportItems = parseStringArray(tx.optJSONArray("quarantinedImportItems"))
+            .filter(::isLocalImportArtifactTopLevelName)
+        val quarantinePathFromTx = tx.optString("importQuarantineDir", "").trim()
+
+        val sidecar = readMatchingSidecarProgress(
+            filesDir = filesDir,
+            sessionId = sessionId,
+            phase = TX_PHASE_COMMITTED,
+            rollbackPath = rollbackPath,
+        )
+        val effectiveQuarantinePath = quarantinePathFromTx.ifEmpty {
+            sidecar?.optString("importQuarantineDir", "")?.trim().orEmpty()
+        }
+        val importQuarantineDir = if (effectiveQuarantinePath.isNotEmpty()) {
+            File(effectiveQuarantinePath)
+        } else if (rollbackDir != null) {
+            File(rollbackDir, TX_IMPORT_QUARANTINE_DIR_NAME).takeIf { it.exists() }
+        } else {
+            null
+        }
+
+        val txCaptured = jsonOptBoolean(tx, "importCleanupCaptured", false)
+        val sidecarCaptured = sidecar != null && jsonOptBoolean(sidecar, "importCleanupCaptured", false)
+        var importCleanupCaptured = txCaptured || sidecarCaptured
+        val pendingImportEntries: MutableList<PendingImportEntry> = when {
+            sidecarCaptured && !txCaptured -> parsePendingImportEntries(sidecar.optJSONArray("pendingImportCleanup"))
+            sidecarCaptured && txCaptured -> {
+                // sidecar 与 tx 均已捕获时取更晚落盘的一份（优先保留尚未清空的剩余项或较新 updatedAtMs）
+                val txUpdated = tx.optLong("updatedAtMs", 0L)
+                val scUpdated = sidecar.optLong("updatedAtMs", 0L)
+                if (scUpdated >= txUpdated) {
+                    parsePendingImportEntries(sidecar.optJSONArray("pendingImportCleanup"))
+                } else {
+                    parsePendingImportEntries(tx.optJSONArray("pendingImportCleanup"))
+                }
+            }
+            txCaptured -> parsePendingImportEntries(tx.optJSONArray("pendingImportCleanup"))
+            else -> mutableListOf()
+        }
+        var walInvalidated = jsonOptBoolean(tx, "walInvalidated", false) ||
+            (sidecar != null && jsonOptBoolean(sidecar, "walInvalidated", false))
+        var vaultNotified = if (!replaceVault) {
+            true
+        } else {
+            jsonOptBoolean(tx, "vaultNotified", false) ||
+                (sidecar != null && jsonOptBoolean(sidecar, "vaultNotified", false))
+        }
+
+        val stagingTmpRoot = File(filesDir, RESTORE_RB_TMP_DIR_NAME)
+        val failedItems = mutableListOf<String>()
+
+        // 1. 按事务隔离边界清理旧图库导入产物（任何异常均不得跳过后续缓存失效）
+        try {
+            if (importQuarantineDir != null && importQuarantineDir.exists()) {
+                if (!deleteTreeChecked(importQuarantineDir, TX_IMPORT_QUARANTINE_DIR_NAME, cleanupFailureHook)) {
+                    failedItems.add(TX_IMPORT_QUARANTINE_DIR_NAME)
+                }
+            }
+            if (!importCleanupCaptured) {
+                val newlyPending = mutableListOf<PendingImportEntry>()
+                val capturedNow = captureAndCleanLegacyImportArtifacts(
+                    filesDir = filesDir,
+                    pendingOut = newlyPending,
+                    failedOut = failedItems,
+                    cleanupFailureHook = cleanupFailureHook,
+                )
+                if (capturedNow) {
+                    importCleanupCaptured = true
+                    pendingImportEntries.clear()
+                    pendingImportEntries.addAll(newlyPending)
+                }
+            } else if (pendingImportEntries.isNotEmpty()) {
+                val stillPending = mutableListOf<PendingImportEntry>()
+                for (entry in pendingImportEntries) {
+                    if (!isSafePendingImportRelPath(entry.relPath)) continue
+                    val target = File(filesDir, entry.relPath)
+                    if (!target.exists()) continue
+                    if (entry.kind == "file") {
+                        if (!target.isFile) continue
+                        if (!entry.sha256.isNullOrBlank()) {
+                            val currentSha = sha256FileOrNull(target)
+                            // 若目标已被新图库覆写成不同内容，绝不误删新图库文件
+                            if (currentSha != null && !currentSha.equals(entry.sha256, ignoreCase = true)) {
+                                continue
+                            }
+                        }
+                        if (!deleteSingleTargetChecked(target, entry.relPath, cleanupFailureHook) && target.exists()) {
+                            stillPending.add(entry)
+                            failedItems.add(entry.relPath)
+                        }
+                    } else {
+                        if (!target.isDirectory) continue
+                        val deleted = if (entry.relPath.startsWith("$MEDIA_IMPORTS_DIR_NAME/")) {
+                            deleteTreeChecked(target, entry.relPath, cleanupFailureHook)
+                        } else {
+                            deleteSingleTargetChecked(target, entry.relPath, cleanupFailureHook)
+                        }
+                        if (!deleted && target.exists()) {
+                            stillPending.add(entry)
+                            failedItems.add(entry.relPath)
+                        }
+                    }
+                }
+                pendingImportEntries.clear()
+                pendingImportEntries.addAll(stillPending)
+            }
+        } catch (_: Throwable) {
+            failedItems.add("import_artifacts_cleanup")
+        }
+
+        // 2. 独立执行缓存失效（绝不因清理异常而跳过；已完成则不再重复调用破坏性 onInvalidateStateWal）
+        if (!walInvalidated) {
+            try {
+                onInvalidateStateWal()
+                walInvalidated = true
+            } catch (_: Throwable) {
+                walInvalidated = false
+                failedItems.add("wal_invalidation")
+                try {
+                    onInvalidateWalCacheOnly?.invoke()
+                } catch (_: Throwable) {
+                }
+            }
+        } else {
+            try {
+                onInvalidateWalCacheOnly?.invoke()
+            } catch (_: Throwable) {
+            }
+        }
+
+        // 3. 独立执行暗室替换通知
+        if (replaceVault && !vaultNotified) {
+            try {
+                onVaultReplaced()
+                vaultNotified = true
+            } catch (_: Throwable) {
+                vaultNotified = false
+                failedItems.add("vault_replaced_hook")
+            }
+        }
+
+        // 4. 独立清理暂存区与回滚仓（严格检查目录枚举与删除结果）
+        if (stagingTmpRoot.exists() && !deleteTreeChecked(stagingTmpRoot, RESTORE_RB_TMP_DIR_NAME, cleanupFailureHook)) {
+            failedItems.add(RESTORE_RB_TMP_DIR_NAME)
+        }
+        if (rollbackDir != null && rollbackDir.exists()) {
+            if (!deleteTreeChecked(rollbackDir, "rollback_dir", cleanupFailureHook)) {
+                failedItems.add("rollback_dir")
+            }
+        }
+
+        val quarantineCleared = importQuarantineDir == null || !importQuarantineDir.exists()
+        val rollbackCleared = rollbackDir == null || !rollbackDir.exists()
+        val stagingCleared = !stagingTmpRoot.exists()
+        val readyToDeleteTx = importCleanupCaptured &&
+            pendingImportEntries.isEmpty() &&
+            quarantineCleared &&
+            walInvalidated &&
+            vaultNotified &&
+            stagingCleared &&
+            rollbackCleared &&
+            failedItems.isEmpty()
+
+        val updatedTxObj = buildTxJsonObject(
+            sessionId = sessionId,
+            phase = TX_PHASE_COMMITTED,
+            rollbackDir = rollbackDir,
+            replaceVault = replaceVault,
+            touchedItems = touchedItems,
+            backedUpItems = backedUpItems,
+            importQuarantineDir = importQuarantineDir,
+            quarantinedImportItems = quarantinedImportItems,
+            importCleanupCaptured = importCleanupCaptured,
+            pendingImportCleanup = pendingImportEntries,
+            walInvalidated = walInvalidated,
+            vaultNotified = vaultNotified,
+        )
+        val sidecarFile = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
+
+        if (!readyToDeleteTx) {
+            // 持久化当前进展到 txFile 与独立 sidecar，保证哪怕 txFile 被锁或后续重试也能保护新库记录
+            val txSaved = try {
+                writeTxJsonAtomic(txFile, updatedTxObj)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            val sidecarSaved = writeSidecarProgressAtomic(filesDir, updatedTxObj)
+            if (!txSaved && !sidecarSaved) {
+                failedItems.add(RESTORE_TX_FILE_NAME)
+            }
+            return TxRecoveryResult(
+                status = TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
+                errorCode = CODE_COMMITTED_CLEANUP_PENDING,
+                failedItems = failedItems.distinct(),
+                replacedVault = replaceVault,
+                walInvalidated = walInvalidated,
+                vaultNotified = vaultNotified,
+                txFileRemaining = txFile.exists(),
+            )
+        }
+
+        // 5. 所有前置清理均 100% 完成后，删除 txFile 与 sidecar，严格校验删除结果
+        val txDeleted = deleteSingleTargetChecked(txFile, RESTORE_TX_FILE_NAME, cleanupFailureHook)
+        if (!txDeleted) {
+            // 删除 txFile 失败时，立刻把“已捕获+已清完+WAL 已失效”同步写入 sidecar（并尽力更新 txFile），
+            // 确保后续重启绝不重删新图库写入的任何导入报告/整理项/journal。
+            try { writeTxJsonAtomic(txFile, updatedTxObj) } catch (_: Throwable) {}
+            writeSidecarProgressAtomic(filesDir, updatedTxObj)
+            return TxRecoveryResult(
+                status = TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
+                errorCode = CODE_COMMITTED_CLEANUP_PENDING,
+                failedItems = listOf(RESTORE_TX_FILE_NAME),
+                replacedVault = replaceVault,
+                walInvalidated = walInvalidated,
+                vaultNotified = vaultNotified,
+                txFileRemaining = txFile.exists(),
+            )
+        }
+
+        if (sidecarFile.exists()) {
+            val sidecarDeleted = deleteSingleTargetChecked(sidecarFile, RESTORE_TX_PROGRESS_FILE_NAME, cleanupFailureHook)
+            if (!sidecarDeleted) {
+                return TxRecoveryResult(
+                    status = TxRecoveryStatus.COMMITTED_CLEANUP_PENDING,
+                    errorCode = CODE_COMMITTED_CLEANUP_PENDING,
+                    failedItems = listOf(RESTORE_TX_PROGRESS_FILE_NAME),
+                    replacedVault = replaceVault,
+                    walInvalidated = walInvalidated,
+                    vaultNotified = vaultNotified,
+                    txFileRemaining = false,
+                )
+            }
+        }
+
+        return TxRecoveryResult(
+            status = TxRecoveryStatus.CLEANED_COMMITTED,
+            replacedVault = replaceVault,
+            walInvalidated = walInvalidated,
+            vaultNotified = vaultNotified,
+            txFileRemaining = false,
+        )
+    }
+
+    /**
+     * 统一幂等已回滚终态清理引擎：原图库数据已 100% 恢复，绝不触碰原库导入报告/同步凭据，
+     * 仅失效非破坏性缓存并清理回滚仓与事务日志；任一清理或删日志失败均返回 `ROLLED_BACK_CLEANUP_PENDING`。
+     */
+    private fun finalizeRolledBackTx(
+        filesDir: File,
+        txFile: File,
+        rollbackDir: File?,
+        replaceVault: Boolean,
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
+        cleanupFailureHook: ((String) -> Boolean)? = null,
+    ): TxRecoveryResult {
+        val stagingTmpRoot = File(filesDir, RESTORE_RB_TMP_DIR_NAME)
+        val sidecarFile = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
+        val failedItems = mutableListOf<String>()
+
+        var cacheInvalidated = true
+        try {
+            onInvalidateWalCacheOnly?.invoke()
+        } catch (_: Throwable) {
+            cacheInvalidated = false
+            failedItems.add("wal_cache_invalidation")
+        }
+
+        if (stagingTmpRoot.exists() && !deleteTreeChecked(stagingTmpRoot, RESTORE_RB_TMP_DIR_NAME, cleanupFailureHook)) {
+            failedItems.add(RESTORE_RB_TMP_DIR_NAME)
+        }
+        if (rollbackDir != null && rollbackDir.exists()) {
+            if (!deleteTreeChecked(rollbackDir, "rollback_dir", cleanupFailureHook)) {
+                failedItems.add("rollback_dir")
+            }
+        }
+
+        val readyToDeleteTx = cacheInvalidated &&
+            !stagingTmpRoot.exists() &&
+            (rollbackDir == null || !rollbackDir.exists()) &&
+            failedItems.isEmpty()
+
+        if (!readyToDeleteTx) {
+            return TxRecoveryResult(
+                status = TxRecoveryStatus.ROLLED_BACK_CLEANUP_PENDING,
+                errorCode = CODE_ROLLED_BACK_CLEANUP_PENDING,
+                failedItems = failedItems.distinct(),
+                replacedVault = replaceVault,
+                walInvalidated = cacheInvalidated,
+                txFileRemaining = txFile.exists(),
+            )
+        }
+
+        val txDeleted = deleteSingleTargetChecked(txFile, RESTORE_TX_FILE_NAME, cleanupFailureHook)
+        if (!txDeleted) {
+            return TxRecoveryResult(
+                status = TxRecoveryStatus.ROLLED_BACK_CLEANUP_PENDING,
+                errorCode = CODE_ROLLED_BACK_CLEANUP_PENDING,
+                failedItems = listOf(RESTORE_TX_FILE_NAME),
+                replacedVault = replaceVault,
+                walInvalidated = cacheInvalidated,
+                txFileRemaining = txFile.exists(),
+            )
+        }
+        if (sidecarFile.exists()) {
+            deleteSingleTargetChecked(sidecarFile, RESTORE_TX_PROGRESS_FILE_NAME, cleanupFailureHook)
+        }
+        return TxRecoveryResult(
+            status = TxRecoveryStatus.ROLLED_BACK,
+            replacedVault = replaceVault,
+            walInvalidated = cacheInvalidated,
+            txFileRemaining = false,
         )
     }
 
@@ -2235,6 +2924,9 @@ internal object BackupArchiveEngine {
         rollbackItemFailureHook: ((String) -> Boolean)? = null,
         simulateCrashAfterRolledBackMarker: Boolean = false,
         onInvalidateStateWal: () -> Unit = {},
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
+        onVaultReplaced: () -> Unit = {},
+        cleanupFailureHook: ((String) -> Boolean)? = null,
     ): TxRecoveryResult {
         val sessionId = tx.optString("sessionId", "").trim()
         val phase = tx.optString("phase", "").trim()
@@ -2243,24 +2935,38 @@ internal object BackupArchiveEngine {
         val replaceVault = jsonOptBoolean(tx, "replaceVault", false)
         val touchedItems = parseStringArray(tx.optJSONArray("touchedItems")).filter(::isAllowedTxManagedItem)
         val backedUpItems = parseStringArray(tx.optJSONArray("backedUpItems")).filter(::isAllowedTxManagedItem)
+        val quarantinedImportItems = parseStringArray(tx.optJSONArray("quarantinedImportItems"))
+            .filter(::isLocalImportArtifactTopLevelName)
+        val quarantinePath = tx.optString("importQuarantineDir", "").trim()
+        val importQuarantineDir = if (quarantinePath.isNotEmpty()) {
+            File(quarantinePath)
+        } else if (rollbackDir != null) {
+            File(rollbackDir, TX_IMPORT_QUARANTINE_DIR_NAME).takeIf { it.isDirectory }
+        } else {
+            null
+        }
         val stagingTmpRoot = File(filesDir, RESTORE_RB_TMP_DIR_NAME)
 
-        // 终态：COMMITTED 或 ROLLED_BACK 均绝不再修改任何线上数据，只补做 WAL 失效、回滚仓、暂存目录与事务日志清理。
-        if (phase == TX_PHASE_COMMITTED || phase == TX_PHASE_ROLLED_BACK) {
-            var walInvalidated = true
-            try {
-                onInvalidateStateWal()
-            } catch (_: Throwable) {
-                walInvalidated = false
-            }
-            try { stagingTmpRoot.deleteRecursively() } catch (_: Exception) {}
-            val cleanedRollback = rollbackDir == null || !rollbackDir.exists() || rollbackDir.deleteRecursively()
-            if (cleanedRollback && walInvalidated) {
-                txFile.delete()
-            }
-            return TxRecoveryResult(
-                status = if (phase == TX_PHASE_COMMITTED) TxRecoveryStatus.CLEANED_COMMITTED else TxRecoveryStatus.ROLLED_BACK,
-                replacedVault = replaceVault,
+        // 终态：COMMITTED 或 ROLLED_BACK 均绝不再修改任何线上媒体/状态数据，走各自严格终态清理。
+        if (phase == TX_PHASE_COMMITTED) {
+            return finalizeCommittedTx(
+                filesDir = filesDir,
+                txFile = txFile,
+                tx = tx,
+                onInvalidateStateWal = onInvalidateStateWal,
+                onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                onVaultReplaced = onVaultReplaced,
+                cleanupFailureHook = cleanupFailureHook,
+            )
+        }
+        if (phase == TX_PHASE_ROLLED_BACK) {
+            return finalizeRolledBackTx(
+                filesDir = filesDir,
+                txFile = txFile,
+                rollbackDir = rollbackDir,
+                replaceVault = replaceVault,
+                onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                cleanupFailureHook = cleanupFailureHook,
             )
         }
 
@@ -2298,12 +3004,48 @@ internal object BackupArchiveEngine {
                     }
                 }
             }
+            // 同步还原在 PREPARE 中已移入事务隔离仓的原图库导入产物
+            if (failedItems.isEmpty() && importQuarantineDir != null && importQuarantineDir.isDirectory) {
+                val importRestoreOrder = LinkedHashSet<String>()
+                quarantinedImportItems.forEach(importRestoreOrder::add)
+                importQuarantineDir.listFiles()?.forEach { child ->
+                    if (isLocalImportArtifactTopLevelName(child.name)) importRestoreOrder.add(child.name)
+                }
+                for (itemName in importRestoreOrder) {
+                    val rbSource = File(importQuarantineDir, itemName)
+                    if (!rbSource.exists()) continue
+                    val liveTarget = File(filesDir, itemName)
+                    if (liveTarget.exists()) {
+                        if (rbSource.isDirectory || !shouldReplaceCorruptedJsonInPrepare(liveTarget, rbSource)) {
+                            continue
+                        }
+                    }
+                    try {
+                        restoreItemFromRollbackCopy(
+                            rbSource = rbSource,
+                            liveTarget = liveTarget,
+                            stagingTmpRoot = stagingTmpRoot,
+                            itemName = itemName,
+                            rollbackItemFailureHook = rollbackItemFailureHook,
+                        )
+                    } catch (_: Exception) {
+                        failedItems.add(itemName)
+                        break
+                    }
+                }
+            }
         } else {
             // SWAP_FILES（或未知非终态）：
-            // 1. 先校验所有预期 backedUpItems 回滚源均完整存在；若旧版日志缺失预期回滚源，保留现有目标与剩余回滚仓并报错。
+            // 1. 先校验所有预期 backedUpItems 与 quarantinedImportItems 回滚源均完整存在；若缺失则保留现场并报错。
             val missingSources = mutableListOf<String>()
             for (itemName in backedUpItems) {
                 val rbSource = if (rollbackDir != null) File(rollbackDir, itemName) else null
+                if (rbSource == null || !rbSource.exists()) {
+                    missingSources.add(itemName)
+                }
+            }
+            for (itemName in quarantinedImportItems) {
+                val rbSource = if (importQuarantineDir != null) File(importQuarantineDir, itemName) else null
                 if (rbSource == null || !rbSource.exists()) {
                     missingSources.add(itemName)
                 }
@@ -2315,6 +3057,7 @@ internal object BackupArchiveEngine {
                     errorCode = ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
                     missingRollbackItems = missingSources,
                     replacedVault = replaceVault,
+                    txFileRemaining = txFile.exists(),
                 )
             }
 
@@ -2340,6 +3083,31 @@ internal object BackupArchiveEngine {
                 } catch (_: Exception) {
                     failedItems.add(itemName)
                     break
+                }
+            }
+
+            // 2b. 从事务隔离仓非破坏性还原原图库的本地导入产物（报告、待整理与 media_imports/）
+            if (failedItems.isEmpty() && importQuarantineDir != null && importQuarantineDir.isDirectory) {
+                val importRestoreOrder = LinkedHashSet<String>()
+                quarantinedImportItems.forEach(importRestoreOrder::add)
+                importQuarantineDir.listFiles()?.forEach { child ->
+                    if (isLocalImportArtifactTopLevelName(child.name)) importRestoreOrder.add(child.name)
+                }
+                for (itemName in importRestoreOrder) {
+                    val rbSource = File(importQuarantineDir, itemName)
+                    if (!rbSource.exists()) continue
+                    try {
+                        restoreItemFromRollbackCopy(
+                            rbSource = rbSource,
+                            liveTarget = File(filesDir, itemName),
+                            stagingTmpRoot = stagingTmpRoot,
+                            itemName = itemName,
+                            rollbackItemFailureHook = rollbackItemFailureHook,
+                        )
+                    } catch (_: Exception) {
+                        failedItems.add(itemName)
+                        break
+                    }
                 }
             }
 
@@ -2370,10 +3138,11 @@ internal object BackupArchiveEngine {
                 errorCode = ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
                 failedItems = failedItems,
                 replacedVault = replaceVault,
+                txFileRemaining = txFile.exists(),
             )
         }
 
-        // 全部回滚项 100% 确认成功：先原子落盘 ROLLED_BACK 标记，同步失效 WAL，再清理回滚仓与事务日志。
+        // 全部回滚项 100% 确认成功：先原子落盘 ROLLED_BACK 标记，再失效非破坏性缓存并清理回滚仓与事务日志。
         if (rollbackDir != null) {
             try {
                 writeTxLogAtomic(
@@ -2384,6 +3153,8 @@ internal object BackupArchiveEngine {
                     replaceVault = replaceVault,
                     touchedItems = touchedItems,
                     backedUpItems = backedUpItems,
+                    importQuarantineDir = importQuarantineDir,
+                    quarantinedImportItems = quarantinedImportItems,
                 )
             } catch (_: Exception) {
                 return TxRecoveryResult(
@@ -2391,27 +3162,28 @@ internal object BackupArchiveEngine {
                     errorCode = ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
                     failedItems = listOf(RESTORE_TX_FILE_NAME),
                     replacedVault = replaceVault,
+                    txFileRemaining = txFile.exists(),
                 )
             }
         }
 
         // 测试断点钩子：模拟 ROLLED_BACK 落盘后、清理完成前进程退出。
         if (simulateCrashAfterRolledBackMarker) {
-            return TxRecoveryResult(status = TxRecoveryStatus.ROLLED_BACK, replacedVault = replaceVault)
+            return TxRecoveryResult(
+                status = TxRecoveryStatus.ROLLED_BACK,
+                replacedVault = replaceVault,
+                txFileRemaining = txFile.exists(),
+            )
         }
 
-        var walInvalidated = true
-        try {
-            onInvalidateStateWal()
-        } catch (_: Throwable) {
-            walInvalidated = false
-        }
-
-        val cleanedRollback = rollbackDir == null || !rollbackDir.exists() || rollbackDir.deleteRecursively()
-        if (cleanedRollback && walInvalidated) {
-            txFile.delete()
-        }
-        return TxRecoveryResult(status = TxRecoveryStatus.ROLLED_BACK, replacedVault = replaceVault)
+        return finalizeRolledBackTx(
+            filesDir = filesDir,
+            txFile = txFile,
+            rollbackDir = rollbackDir,
+            replaceVault = replaceVault,
+            onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+            cleanupFailureHook = cleanupFailureHook,
+        )
     }
 
     private fun shouldReplaceCorruptedJsonInPrepare(liveTarget: File, rbSource: File): Boolean {
@@ -2949,7 +3721,41 @@ internal object BackupArchiveEngine {
         simulateCrashAfterRolledBackMarker: Boolean = false,
         onVaultReplaced: () -> Unit = {},
         onInvalidateStateWal: () -> Unit = {},
-    ) {
+        onInvalidateWalCacheOnly: (() -> Unit)? = null,
+        cleanupFailureHook: ((String) -> Boolean)? = null,
+    ): TxRecoveryResult {
+        val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
+        // 写入边界门禁：绝不盲目覆写尚未收敛的残留事务日志；终态待清理先尝试收敛，仍失败则拒入
+        if (txFile.isFile) {
+            val existingPhase = inspectPendingRestorePhase(filesDir)
+            if (existingPhase == TX_PHASE_COMMITTED || existingPhase == TX_PHASE_ROLLED_BACK) {
+                val prior = recoverIncompleteRestoreDetailed(
+                    filesDir = filesDir,
+                    onInvalidateStateWal = onInvalidateStateWal,
+                    onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                    onVaultReplaced = onVaultReplaced,
+                    cleanupFailureHook = cleanupFailureHook,
+                )
+                if (!prior.completedCleanly || txFile.exists()) {
+                    throw BackupException(
+                        prior.errorCode ?: CODE_COMMITTED_CLEANUP_PENDING,
+                        "Previous restore transaction still has pending cleanup",
+                    )
+                }
+            } else if (existingPhase != null) {
+                throw BackupException(
+                    ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
+                    "Previous incomplete restore transaction must finish recovery first",
+                )
+            } else if (!deleteSingleTargetChecked(txFile, RESTORE_TX_FILE_NAME, cleanupFailureHook)) {
+                throw BackupException("io_error", "Could not clear unreadable previous restore_tx.json")
+            }
+        }
+        val leftoverSidecar = File(filesDir, RESTORE_TX_PROGRESS_FILE_NAME)
+        if (leftoverSidecar.exists()) {
+            try { leftoverSidecar.delete() } catch (_: Throwable) {}
+        }
+
         if (rollbackDir.exists()) rollbackDir.deleteRecursively()
         if (!rollbackDir.mkdirs() && !rollbackDir.isDirectory) {
             throw BackupException("io_error", "Could not create rollback directory")
@@ -2975,10 +3781,20 @@ internal object BackupArchiveEngine {
             managedItems.add(VAULT_STAGING_DIR_NAME)
         }
 
+        // 先枚举旧图库本地导入产物并规划按事务隔离目录（listFiles 失败则立即在动文件前中止）
+        val rootEntries = listDirChecked(filesDir, "filesDir", cleanupFailureHook)
+            ?: throw BackupException("io_error", "Could not list filesDir before restore swap")
+        val plannedImportItems = rootEntries
+            .map { it.name }
+            .filter(::isLocalImportArtifactTopLevelName)
+            .sorted()
+        val importQuarantineDir = File(rollbackDir, TX_IMPORT_QUARANTINE_DIR_NAME)
+
         val backedUpItems = mutableListOf<String>()
+        val quarantinedImportItems = mutableListOf<String>()
         val plannedBackupItems = managedItems.filter { File(filesDir, it).exists() }
-        val txFile = File(filesDir, RESTORE_TX_FILE_NAME)
         var currentPhase = TX_PHASE_PREPARE
+        var committedTxObj: JSONObject? = null
 
         try {
             // 阶段 1 (PREPARE)：在搬动第 1 个线上文件前先原子落盘事务日志，保证任意点强杀均可冷启自愈
@@ -2990,6 +3806,9 @@ internal object BackupArchiveEngine {
                 replaceVault = replaceVault,
                 touchedItems = managedItems,
                 backedUpItems = plannedBackupItems,
+                importQuarantineDir = importQuarantineDir,
+                quarantinedImportItems = plannedImportItems,
+                importCleanupCaptured = false,
             )
 
             for (itemName in managedItems) {
@@ -3000,7 +3819,22 @@ internal object BackupArchiveEngine {
                 }
             }
 
-            // 阶段 2 (SWAP_FILES)：全部旧文件已安全移入回滚仓，落盘 SWAP_FILES 后再移入新文件
+            // 将旧图库的本机导入产物（报告、待整理与 media_imports/）按事务移入专属隔离仓，
+            // 提交后仅清理该隔离仓，绝不再按文件名全局清扫从而杜绝重放误删新库数据；回滚时完整还原。
+            if (plannedImportItems.isNotEmpty()) {
+                if (!importQuarantineDir.mkdirs() && !importQuarantineDir.isDirectory) {
+                    throw BackupException("io_error", "Could not create import quarantine directory")
+                }
+                for (itemName in plannedImportItems) {
+                    val live = File(filesDir, itemName)
+                    if (live.exists()) {
+                        moveReplace(live, File(importQuarantineDir, itemName))
+                        quarantinedImportItems.add(itemName)
+                    }
+                }
+            }
+
+            // 阶段 2 (SWAP_FILES)：全部旧文件与旧导入产物均已安全移入回滚仓/隔离仓，落盘 SWAP_FILES 后再移入新文件
             writeTxLogAtomic(
                 txFile = txFile,
                 sessionId = sessionId,
@@ -3009,6 +3843,9 @@ internal object BackupArchiveEngine {
                 replaceVault = replaceVault,
                 touchedItems = managedItems,
                 backedUpItems = backedUpItems,
+                importQuarantineDir = importQuarantineDir,
+                quarantinedImportItems = quarantinedImportItems,
+                importCleanupCaptured = true,
             )
             currentPhase = TX_PHASE_SWAP_FILES
 
@@ -3062,35 +3899,30 @@ internal object BackupArchiveEngine {
 
             // 仅用于单测模拟 SWAP_FILES 阶段进程被强杀：有意保留 txFile 与 rollbackDir，不进入 COMMITTED
             if (simulateCrashBeforeCommit) {
-                return
+                return TxRecoveryResult(
+                    status = TxRecoveryStatus.NO_TX,
+                    replacedVault = replaceVault,
+                    txFileRemaining = txFile.exists(),
+                )
             }
 
-            // 阶段 3 (COMMITTED)：事务提交落盘 -> 排他写锁内同步失效 WAL 与重置暗室 -> 清理回滚快照与事务日志
-            writeTxLogAtomic(
-                txFile = txFile,
+            // 阶段 3 (COMMITTED)：不可逆提交分界线落盘。落盘后跳出回滚 catch 块，绝不再回滚已提交的新图库。
+            val committedObj = buildTxJsonObject(
                 sessionId = sessionId,
                 phase = TX_PHASE_COMMITTED,
                 rollbackDir = rollbackDir,
                 replaceVault = replaceVault,
                 touchedItems = managedItems,
                 backedUpItems = backedUpItems,
+                importQuarantineDir = importQuarantineDir,
+                quarantinedImportItems = quarantinedImportItems,
+                importCleanupCaptured = true,
+                pendingImportCleanup = emptyList(),
+                walInvalidated = false,
+                vaultNotified = !replaceVault,
             )
-            var walInvalidated = true
-            try {
-                onInvalidateStateWal()
-            } catch (_: Throwable) {
-                walInvalidated = false
-            }
-            if (replaceVault) {
-                try {
-                    onVaultReplaced()
-                } catch (_: Throwable) {
-                }
-            }
-            val cleanedRollback = !rollbackDir.exists() || rollbackDir.deleteRecursively()
-            if (cleanedRollback && walInvalidated) {
-                txFile.delete()
-            }
+            writeTxJsonAtomic(txFile, committedObj)
+            committedTxObj = committedObj
         } catch (error: Throwable) {
             // 回滚前先立刻释放 sandboxDir 腾出磁盘空间，彻底消除低空间回滚 ENOSPC 死循环
             try { sandboxDir.deleteRecursively() } catch (_: Exception) {}
@@ -3107,6 +3939,9 @@ internal object BackupArchiveEngine {
                         replaceVault = replaceVault,
                         touchedItems = managedItems,
                         backedUpItems = if (currentPhase == TX_PHASE_SWAP_FILES) backedUpItems else plannedBackupItems,
+                        importQuarantineDir = importQuarantineDir,
+                        quarantinedImportItems = if (currentPhase == TX_PHASE_SWAP_FILES) quarantinedImportItems else plannedImportItems,
+                        importCleanupCaptured = currentPhase == TX_PHASE_SWAP_FILES,
                     )
                 }
             } catch (_: Exception) {
@@ -3117,6 +3952,9 @@ internal object BackupArchiveEngine {
                     replaceVault = replaceVault,
                     touchedItems = managedItems,
                     backedUpItems = if (currentPhase == TX_PHASE_SWAP_FILES) backedUpItems else plannedBackupItems,
+                    importQuarantineDir = importQuarantineDir,
+                    quarantinedImportItems = if (currentPhase == TX_PHASE_SWAP_FILES) quarantinedImportItems else plannedImportItems,
+                    importCleanupCaptured = currentPhase == TX_PHASE_SWAP_FILES,
                 )
             }
             val rollbackOutcome = executeTxRollback(
@@ -3126,6 +3964,9 @@ internal object BackupArchiveEngine {
                 rollbackItemFailureHook = rollbackItemFailureHook,
                 simulateCrashAfterRolledBackMarker = simulateCrashAfterRolledBackMarker,
                 onInvalidateStateWal = onInvalidateStateWal,
+                onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+                onVaultReplaced = onVaultReplaced,
+                cleanupFailureHook = cleanupFailureHook,
             )
             if (rollbackOutcome.status == TxRecoveryStatus.ROLLBACK_INCOMPLETE) {
                 throw BackupException(
@@ -3137,33 +3978,79 @@ internal object BackupArchiveEngine {
             if (error is BackupException) throw error
             throw BackupException("io_error", error.message ?: "Atomic restore swap failed and rolled back")
         }
+
+        // 已原子落盘 COMMITTED：在排他写锁内执行统一幂等终态清理（与冷启动共享同一实现）
+        return finalizeCommittedTx(
+            filesDir = filesDir,
+            txFile = txFile,
+            tx = requireNotNull(committedTxObj),
+            onInvalidateStateWal = onInvalidateStateWal,
+            onInvalidateWalCacheOnly = onInvalidateWalCacheOnly,
+            onVaultReplaced = onVaultReplaced,
+            cleanupFailureHook = cleanupFailureHook,
+        )
     }
 
     private fun buildTxJsonObject(
         sessionId: String,
         phase: String,
-        rollbackDir: File,
+        rollbackDir: File?,
         replaceVault: Boolean,
         touchedItems: List<String>,
         backedUpItems: List<String>,
+        importQuarantineDir: File? = null,
+        quarantinedImportItems: List<String> = emptyList(),
+        importCleanupCaptured: Boolean = false,
+        pendingImportCleanup: List<PendingImportEntry> = emptyList(),
+        walInvalidated: Boolean = false,
+        vaultNotified: Boolean = !replaceVault,
     ): JSONObject = JSONObject().apply {
         put("sessionId", sessionId)
         put("phase", phase)
-        put("rollbackDir", rollbackDir.absolutePath)
+        if (rollbackDir != null) {
+            put("rollbackDir", rollbackDir.absolutePath)
+        }
         put("replaceVault", replaceVault)
         put("updatedAtMs", System.currentTimeMillis())
         put("touchedItems", JSONArray().apply { touchedItems.forEach(::put) })
         put("backedUpItems", JSONArray().apply { backedUpItems.forEach(::put) })
+        if (importQuarantineDir != null) {
+            put("importQuarantineDir", importQuarantineDir.absolutePath)
+        }
+        if (quarantinedImportItems.isNotEmpty()) {
+            put("quarantinedImportItems", JSONArray().apply { quarantinedImportItems.forEach(::put) })
+        }
+        put("importCleanupCaptured", importCleanupCaptured)
+        if (pendingImportCleanup.isNotEmpty()) {
+            put("pendingImportCleanup", encodePendingImportEntries(pendingImportCleanup))
+        }
+        put("walInvalidated", walInvalidated)
+        put("vaultNotified", vaultNotified)
+    }
+
+    private fun writeTxJsonAtomic(txFile: File, obj: JSONObject) {
+        val tmp = File(txFile.parentFile, "${txFile.name}.tmp")
+        writeTextSynced(tmp, obj.toString())
+        if (!atomicRenameFile(tmp, txFile)) {
+            tmp.delete()
+            throw IOException("Failed to atomically persist restore_tx.json")
+        }
     }
 
     private fun writeTxLogAtomic(
         txFile: File,
         sessionId: String,
         phase: String,
-        rollbackDir: File,
+        rollbackDir: File?,
         replaceVault: Boolean,
         touchedItems: List<String>,
         backedUpItems: List<String>,
+        importQuarantineDir: File? = null,
+        quarantinedImportItems: List<String> = emptyList(),
+        importCleanupCaptured: Boolean = false,
+        pendingImportCleanup: List<PendingImportEntry> = emptyList(),
+        walInvalidated: Boolean = false,
+        vaultNotified: Boolean = !replaceVault,
     ) {
         val obj = buildTxJsonObject(
             sessionId = sessionId,
@@ -3172,13 +4059,14 @@ internal object BackupArchiveEngine {
             replaceVault = replaceVault,
             touchedItems = touchedItems,
             backedUpItems = backedUpItems,
+            importQuarantineDir = importQuarantineDir,
+            quarantinedImportItems = quarantinedImportItems,
+            importCleanupCaptured = importCleanupCaptured,
+            pendingImportCleanup = pendingImportCleanup,
+            walInvalidated = walInvalidated,
+            vaultNotified = vaultNotified,
         )
-        val tmp = File(txFile.parentFile, "${txFile.name}.tmp")
-        writeTextSynced(tmp, obj.toString())
-        if (!atomicRenameFile(tmp, txFile)) {
-            tmp.delete()
-            throw IOException("Failed to atomically persist restore_tx.json")
-        }
+        writeTxJsonAtomic(txFile, obj)
     }
 
     private fun atomicRenameFile(source: File, target: File): Boolean {
@@ -3454,33 +4342,41 @@ internal object BackupArchiveEngine {
         var remaining = (availableSpaceBytes - SPACE_SAFETY_MARGIN_BYTES).coerceAtLeast(0L)
         val jsonLimit = 64L * 1024L * 1024L
         val manifestFile = File(sandboxDir, ENTRY_MANIFEST)
-        ZipInputStream(archiveInput).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val name = entry.name
-                if (manifest != null || received.size >= MAX_ARCHIVE_ENTRIES ||
-                    entry.isDirectory || !isSafeArchiveEntryPath(name) || name in received) {
-                    throw BackupException("corrupt_archive", "Unexpected device migration entry")
+        try {
+            ZipInputStream(archiveInput).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val name = entry.name
+                    if (manifest != null || received.size >= MAX_ARCHIVE_ENTRIES ||
+                        entry.isDirectory || !isSafeArchiveEntryPath(name) || name in received) {
+                        throw BackupException("corrupt_archive", "Unexpected device migration entry")
+                    }
+                    if (name == ENTRY_MANIFEST) {
+                        extractAndHash(zip, manifestFile, minOf(remaining, jsonLimit))
+                        manifest = JSONObject(manifestFile.readText(StandardCharsets.UTF_8))
+                        if (!manifestFile.delete()) throw BackupException("io_error", "Could not clear migration manifest")
+                    } else {
+                        val destination = File(sandboxDir, name)
+                        destination.parentFile?.mkdirs()
+                        val limit = if (name.endsWith(".json")) minOf(remaining, jsonLimit) else remaining
+                        migrationProgress?.readTotals(entry.extra)
+                        val record = extractAndHash(zip, destination, limit, migrationProgress)
+                        migrationProgress?.item()
+                        received[name] = record
+                        remaining -= record.first
+                        onProgress(received.size, 0)
+                    }
                 }
-                if (name == ENTRY_MANIFEST) {
-                    extractAndHash(zip, manifestFile, minOf(remaining, jsonLimit))
-                    manifest = JSONObject(manifestFile.readText(StandardCharsets.UTF_8))
-                    if (!manifestFile.delete()) throw BackupException("io_error", "Could not clear migration manifest")
-                } else {
-                    val destination = File(sandboxDir, name)
-                    destination.parentFile?.mkdirs()
-                    val limit = if (name.endsWith(".json")) minOf(remaining, jsonLimit) else remaining
-                    migrationProgress?.readTotals(entry.extra)
-                    val record = extractAndHash(zip, destination, limit, migrationProgress)
-                    migrationProgress?.item()
-                    received[name] = record
-                    remaining -= record.first
-                    onProgress(received.size, 0)
-                }
+                // The ZIP parser stops at the central directory. Read through the authenticated final chunk.
+                val buffer = ByteArray(IO_BUFFER_SIZE)
+                while (archiveInput.read(buffer) != -1) { /* bounded by the decrypting stream */ }
             }
-            // The ZIP parser stops at the central directory. Read through the authenticated final chunk.
-            val buffer = ByteArray(IO_BUFFER_SIZE)
-            while (archiveInput.read(buffer) != -1) { /* bounded by the decrypting stream */ }
+        } catch (error: BackupException) {
+            throw error
+        } catch (error: ZipException) {
+            throw BackupException("corrupt_archive", error.message ?: "Corrupted streaming backup archive")
+        } catch (error: java.io.EOFException) {
+            throw BackupException("corrupt_archive", error.message ?: "Truncated streaming backup archive")
         }
         migrationProgress?.advance(0, terminal = true)
         val index = manifest ?: throw BackupException("invalid_manifest", "Missing migration manifest")
