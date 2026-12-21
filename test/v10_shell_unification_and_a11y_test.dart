@@ -19,6 +19,7 @@ import 'package:couple_photo_prototype/pages/quick_triage_page.dart';
 import 'package:couple_photo_prototype/pages/vault_home_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/background_import_coordinator.dart';
+import 'package:couple_photo_prototype/services/import_report_history_store.dart';
 import 'package:couple_photo_prototype/services/burst_similarity_helper.dart';
 import 'package:couple_photo_prototype/services/local_media_gallery_service.dart';
 import 'package:couple_photo_prototype/services/media_import_service.dart';
@@ -227,6 +228,17 @@ void main() {
 
     messenger.setMockMethodCallHandler(_storageChannel, (call) async {
       switch (call.method) {
+        case 'readDetailed':
+          final name = (call.arguments as Map)['fileName'] as String;
+          return <String, Object?>{
+            'ok': true,
+            'exists': storageMap.containsKey(name),
+            'content': storageMap[name],
+          };
+        case 'writeDetailed':
+          final args = call.arguments as Map;
+          storageMap[args['fileName'] as String] = args['content'] as String;
+          return <String, Object?>{'ok': true};
         case 'read':
           final key = (call.arguments as Map?)?['key']?.toString() ?? '';
           return storageMap[key];
@@ -501,17 +513,34 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
+      await ImportReportHistoryStore.instance.resetForLibraryRestore();
       final imgPath = _writeTempPng(tempDir, 'deeplink_photo.png');
       final sharedPath1 = _writeTempPng(tempDir, 'shared_in_1.png');
       final sharedPath2 = _writeTempPng(tempDir, 'shared_in_2.png');
+      String? importedOperationId;
+      String? acknowledgedOperationId;
 
-      // 模拟原生 importUrisDetailed 返回 2 张不带 operationId 的分享新图，严格校验不双重入库
+      // Return the operation identity provided to the native import channel.
       messenger.setMockMethodCallHandler(_mediaChannel, (call) async {
         if (call.method == 'listPendingImports') return const <Object?>[];
-        if (call.method == 'acknowledgeImport') return true;
+        if (call.method == 'acknowledgeImport') {
+          acknowledgedOperationId = (call.arguments as Map)['operationId'] as String;
+          return true;
+        }
         if (call.method == 'importUrisDetailed') {
+          final args = call.arguments as Map;
+          importedOperationId = args['operationId'] as String;
+          expect(args['uris'], <String>[
+            'content://media/external/images/media/888',
+            'content://media/external/images/media/889',
+          ]);
           return <String, Object?>{
-            'operationId': null,
+            'operationId': args['operationId'],
+            'batchId': args['batchId'],
+            'chunkIndex': args['chunkIndex'],
+            'attemptId': args['attemptId'],
+            'sourceIndices': args['sourceIndices'],
+            'journalPersisted': true,
             'status': 'success',
             'items': <Map<String, Object?>>[
               <String, Object?>{
@@ -604,6 +633,9 @@ void main() {
       );
       // 严格校验只写入 1 次（原有 1 张 + 分享 2 张 = 3 张，绝不翻倍成 5 张）
       expect(lib.albumById(album.albumId)!.photos.length, 3);
+      expect(importedOperationId, isNotEmpty);
+      expect(acknowledgedOperationId, importedOperationId);
+      expect(storageMap['import_report_history.json'], isNotNull);
 
       // 通过事件流下发桌面小组件单图 Deep-link -> 精准直达 PhotoViewerPage
       intentCtrl.add(<String, dynamic>{

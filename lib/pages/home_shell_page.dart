@@ -91,6 +91,7 @@ import 'wax_envelope_unseal_page.dart';
 part 'home/home_navigation.dart';
 part 'home/home_selection.dart';
 part 'home/home_layout.dart';
+part 'home/home_import_recovery.dart';
 part 'home/home_gallery.dart';
 part 'home/home_tabs.dart';
 part 'home/home_creation.dart';
