@@ -111,6 +111,7 @@ required = {
         'Landroidx/work/ListenableWorker;',
         'Landroidx/work/InputMerger;',
         'Landroidx/startup/Initializer;',
+        'Lio/flutter/plugins/GeneratedPluginRegistrant;',
         'Landroidx/camera/camera2/Camera2Config$DefaultProvider;',
         'Lcom/withyou/couple_photo_prototype/MainActivity;',
         'Lcom/withyou/couple_photo_prototype/WithYouWidgetRenderer;',
@@ -165,6 +166,9 @@ for e in app:
 classes = set()
 class_sections = {}
 tracked_signatures = {
+    'Lio/flutter/plugins/GeneratedPluginRegistrant;': [
+        r"name\s*:\s*'registerWith'\s+type\s*:\s*'\(Lio/flutter/embedding/engine/FlutterEngine;\)V'",
+    ],
     'Landroidx/work/impl/WorkDatabase_Impl;': [
         r"name\s*:\s*'<init>'\s+type\s*:\s*'\(\)V'",
     ],
