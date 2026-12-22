@@ -376,11 +376,14 @@ void main() {
       );
     });
 
-    test('设置页版本号 V11.8 且无 FTS5 / 补读GPS / 扫码黑话残留', () {
+    test('Settings match the app version and omit retired terms', () {
       final settingsSrc = _stripDartComments(
         File('lib/widgets/gallery_settings_sheet.dart').readAsStringSync(),
       );
-      expect(settingsSrc, contains('与你同框 · V11.8'));
+      final version = RegExp(r'^version: (\d+\.\d+\.\d+)\+', multiLine: true)
+          .firstMatch(File('pubspec.yaml').readAsStringSync())!
+          .group(1)!;
+      expect(settingsSrc, contains('与你同框 · V$version'));
       expect(settingsSrc.contains('progress.searchEngine.toUpperCase()'), isFalse);
 
       final qrSrc = _stripDartComments(

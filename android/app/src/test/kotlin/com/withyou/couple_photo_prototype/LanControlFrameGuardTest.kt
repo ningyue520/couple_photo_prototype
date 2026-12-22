@@ -71,6 +71,21 @@ class LanControlFrameGuardTest {
         }
     }
 
+    @Test fun acceptsFullSizeMediaAndRejectsMalformedTails() {
+        for ((kind, size) in listOf("blob_chunk_part" to 1048576, "blob_response" to 6291456)) {
+            val data = java.util.Base64.getEncoder().encodeToString(ByteArray(size))
+            val prefix = frame(kind).dropLast(1) + ",\"data\": \""
+            val bytes = (prefix + data + "\"}").toByteArray()
+            assertSame(bytes, LanControlFrameGuard.requirePayload(kind, bytes, "peer"))
+            for (tail in listOf("!", "===", " A", "=A", "\\", "中")) {
+                reject(prefix + data + tail + "\"}", kind)
+            }
+            reject(prefix + "\"}", kind)
+            reject(prefix + data, kind)
+            reject(prefix + data + "\",\"data\":\"QQ==\"}", kind)
+        }
+    }
+
     @Test fun allowsOtherKnownHeadersWithoutRelabelingMedia() {
         for (kind in listOf("sync_hello", "envelopes", "co_view", "space_unbound", "pair_ack")) {
             val json = """{"protocolVersion":1,"frameKind":"$kind","spaceId":"x"}"""

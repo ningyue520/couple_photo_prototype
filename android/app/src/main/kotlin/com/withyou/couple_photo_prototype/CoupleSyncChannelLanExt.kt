@@ -209,7 +209,6 @@ internal object LanControlFrameGuard {
         "blob_get", "blob_resume_query", "blob_resume_reply", "blob_has_query", "blob_has_reply", "blob_chunk_end",
     )
     private val otherKinds = setOf("sync_hello", "envelopes", "co_view", "space_unbound", "pair_ack")
-    private val dataToken = Regex("""\s*"[A-Za-z0-9+/]++={0,2}""" + '"')
     private val fields = setOf(
         "algorithm", "keyVersion", "nonceB64", "ciphertextB64", "authTagB64",
         "senderMemberId", "senderDeviceId", "envelopeId", "sentAtMs",
@@ -217,6 +216,26 @@ internal object LanControlFrameGuard {
     private val token = Regex("""\s*("[^"\\\x00-\x1F]*+"|[1-9][0-9]*+|[{}:,])""")
 
     private fun reject(): Nothing = throw SecurityException("Unsealed LAN control frame rejected")
+
+    // Android's regex matcher can reject valid multi-MiB Base64 tokens.
+    // Scan in place, keeping the same alphabet, padding and quote boundaries.
+    private fun endOfData(json: String, start: Int): Int {
+        var i = start
+        while (i < json.length && json[i] in " \n\r\t") i++
+        if (json.getOrNull(i) != '"') reject()
+        val first = ++i
+        while (i < json.length) {
+            when (json[i]) {
+                in 'A'..'Z', in 'a'..'z', in '0'..'9', '+', '/' -> i++
+                else -> break
+            }
+        }
+        if (i == first) reject()
+        if (json.getOrNull(i) == '=') i++
+        if (json.getOrNull(i) == '=') i++
+        if (json.getOrNull(i) != '"') reject()
+        return i + 1
+    }
 
     fun requirePayload(kind: String, bytes: ByteArray?, peer: String?): ByteArray {
         if (bytes == null) reject()
@@ -257,9 +276,7 @@ internal object LanControlFrameGuard {
                 "frameKind" -> expect("\"$kind\"")
                 "data" -> {
                     if (kind !in dataKinds) reject()
-                    // Skip the ciphertext in place instead of copying a multi-MiB token.
-                    val match = dataToken.matchAt(json, offset) ?: reject()
-                    offset = match.range.last + 1
+                    offset = endOfData(json, offset)
                 }
                 "sealed" -> {
                     val keys = readObject { field ->

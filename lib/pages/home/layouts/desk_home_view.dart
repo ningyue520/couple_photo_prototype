@@ -3472,8 +3472,12 @@ class _DeskEmptyMainFrame extends StatelessWidget {
           Text(
             subtitle,
             textAlign: TextAlign.center,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
+            maxLines: MediaQuery.textScalerOf(context).scale(12.2) > 18.3
+                ? null
+                : 2,
+            overflow: MediaQuery.textScalerOf(context).scale(12.2) > 18.3
+                ? TextOverflow.clip
+                : TextOverflow.ellipsis,
             style: ThemeTypography.metaStyle(
               color: theme.textSecondary,
               fontSize: compactHeight ? 11.2 : 12.2,

@@ -126,15 +126,18 @@ class HomeMagazineHeader extends StatelessWidget {
                           },
                     child: Align(
                       alignment: Alignment.centerLeft,
-                      child: Text(
-                        '与你同框',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ThemeTypography.titleStyle(
-                          fontSize: 27,
-                          letterSpacing: pack.titleLetterSpacing,
-                          fontWeight: FontWeight.w600,
-                          color: theme.textPrimary,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '与你同框',
+                          maxLines: 1,
+                          style: ThemeTypography.titleStyle(
+                            fontSize: 27,
+                            letterSpacing: pack.titleLetterSpacing,
+                            fontWeight: FontWeight.w600,
+                            color: theme.textPrimary,
+                          ),
                         ),
                       ),
                     ),
