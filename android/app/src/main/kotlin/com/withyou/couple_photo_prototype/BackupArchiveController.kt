@@ -447,29 +447,81 @@ internal object BackupPassphraseThrottleStore {
         }
     }
 
+    private val osRenameMethod: Method? by lazy {
+        try {
+            Class.forName("android.system.Os")
+                .getMethod("rename", String::class.java, String::class.java)
+                .takeIf { java.lang.reflect.Modifier.isStatic(it.modifiers) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    internal fun atomicReplaceBytes(
+        target: File,
+        payload: ByteArray,
+        atomicRenamer: ((File, File) -> Boolean)? = null,
+    ): Boolean {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
+        }
+        val tmp = File(parent ?: File("."), "${target.name}.${UUID.randomUUID()}.tmp")
+        var replaced = false
+        return try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                try { fos.fd.sync() } catch (_: Throwable) {}
+            }
+            replaced = if (atomicRenamer != null) {
+                atomicRenamer(tmp, target)
+            } else {
+                atomicRenameFileSafe(tmp, target)
+            }
+            replaced
+        } catch (_: Throwable) {
+            false
+        } finally {
+            if (!replaced) {
+                try { if (tmp.exists()) tmp.delete() } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun atomicRenameFileSafe(source: File, target: File): Boolean {
+        if (!source.isFile) return false
+        val renameMethod = osRenameMethod
+        if (renameMethod != null) {
+            // Android API 24+: same-directory Os.rename atomically replaces target without ever
+            // deleting target beforehand or falling back to non-atomic in-place FileOutputStream.
+            return try {
+                renameMethod.invoke(null, source.absolutePath, target.absolutePath)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (source.renameTo(target)) return true
+        if (!target.exists() || target.isDirectory) return false
+        val parent = target.parentFile ?: File(".")
+        val oldBackup = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}.old.rename.tmp")
+        if (!target.renameTo(oldBackup)) return false
+        if (source.renameTo(target)) {
+            try { oldBackup.delete() } catch (_: Throwable) {}
+            return true
+        }
+        try { oldBackup.renameTo(target) } catch (_: Throwable) {}
+        return false
+    }
+
     private fun persistEntriesLocked(filesDir: File, entries: Map<String, ThrottleEntry>) {
         try {
             if (!filesDir.exists()) filesDir.mkdirs()
             val signed = buildSignedPayloadLocked(filesDir, entries) ?: return
             val fullPayload = signed.toByteArray(StandardCharsets.UTF_8)
             val target = File(filesDir, FILE_NAME)
-            val tmp = File(filesDir, "$FILE_NAME.${UUID.randomUUID()}.tmp")
-            FileOutputStream(tmp).use { fos ->
-                fos.write(fullPayload)
-                fos.flush()
-                try { fos.fd.sync() } catch (_: Throwable) {}
-            }
-            if (!tmp.renameTo(target)) {
-                if (target.exists()) target.delete()
-                if (!tmp.renameTo(target)) {
-                    FileOutputStream(target).use { fos ->
-                        fos.write(fullPayload)
-                        fos.flush()
-                        try { fos.fd.sync() } catch (_: Throwable) {}
-                    }
-                    tmp.delete()
-                }
-            }
+            atomicReplaceBytes(target, fullPayload)
         } catch (_: Throwable) {
         }
     }
@@ -608,23 +660,7 @@ internal object BackupPassphraseThrottleStore {
         val fresh = ByteArray(32).also { secureRandom.nextBytes(it) }
         try {
             if (!filesDir.exists()) filesDir.mkdirs()
-            val tmp = File(filesDir, "$SEED_FILE_NAME.${UUID.randomUUID()}.tmp")
-            FileOutputStream(tmp).use { fos ->
-                fos.write(fresh)
-                fos.flush()
-                try { fos.fd.sync() } catch (_: Throwable) {}
-            }
-            if (!tmp.renameTo(seedFile)) {
-                if (seedFile.exists()) seedFile.delete()
-                if (!tmp.renameTo(seedFile)) {
-                    FileOutputStream(seedFile).use { fos ->
-                        fos.write(fresh)
-                        fos.flush()
-                        try { fos.fd.sync() } catch (_: Throwable) {}
-                    }
-                    tmp.delete()
-                }
-            }
+            atomicReplaceBytes(seedFile, fresh)
         } catch (_: Throwable) {
         }
         return fresh

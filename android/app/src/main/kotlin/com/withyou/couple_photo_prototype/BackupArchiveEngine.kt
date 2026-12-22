@@ -453,6 +453,7 @@ internal object BackupArchiveEngine {
         try {
             Class.forName("android.system.Os")
                 .getMethod("rename", String::class.java, String::class.java)
+                .takeIf { java.lang.reflect.Modifier.isStatic(it.modifiers) }
         } catch (_: Throwable) {
             null
         }
@@ -462,6 +463,7 @@ internal object BackupArchiveEngine {
         try {
             Class.forName("android.system.Os")
                 .getMethod("link", String::class.java, String::class.java)
+                .takeIf { java.lang.reflect.Modifier.isStatic(it.modifiers) }
         } catch (_: Throwable) {
             null
         }
@@ -5043,18 +5045,33 @@ internal object BackupArchiveEngine {
     }
 
     private fun atomicRenameFile(source: File, target: File): Boolean {
+        if (!source.exists()) return false
         val renameMethod = osRenameMethod
         if (renameMethod != null) {
-            try {
+            // Android API 24-36 (POSIX): Os.rename atomically replaces an existing same-directory
+            // target. Never delete target on failure (e.g. ENOSPC, EXDEV, EACCES) so existing
+            // healthy files / restore_tx.json are always preserved intact.
+            return try {
                 renameMethod.invoke(null, source.absolutePath, target.absolutePath)
-                return true
+                true
             } catch (_: Throwable) {
+                false
             }
         }
-        if (target.exists()) {
-            target.delete()
+        // Non-Android JVM fallback (e.g. Windows host tests where renameTo cannot overwrite):
+        if (source.renameTo(target)) return true
+        if (!target.exists() || target.isDirectory || source.isDirectory) return false
+        val parent = target.parentFile ?: File(".")
+        val oldBackup = File(parent, ".${target.name}.${UUID.randomUUID().toString().take(8)}.old.rename.tmp")
+        if (!target.renameTo(oldBackup)) {
+            return false
         }
-        return source.renameTo(target)
+        if (source.renameTo(target)) {
+            try { oldBackup.delete() } catch (_: Throwable) {}
+            return true
+        }
+        try { oldBackup.renameTo(target) } catch (_: Throwable) {}
+        return false
     }
 
     private fun moveReplace(source: File, target: File) {
@@ -5094,7 +5111,7 @@ internal object BackupArchiveEngine {
             if (target.renameTo(oldTargetBackup)) {
                 movedOldTarget = true
             } else {
-                if (target.isDirectory) target.deleteRecursively() else target.delete()
+                throw IOException("Failed to stage existing target before atomic directory replace: ${target.name}")
             }
         }
 
