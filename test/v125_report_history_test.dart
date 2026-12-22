@@ -176,4 +176,42 @@ void main() {
     expect(store.reports, isEmpty);
     expect(store.loadFailed, isFalse);
   });
+  test('recovery resolves an already committed unknown without changing known items', () async {
+    await begin('pending', 2);
+    await store.planChunk(
+      batchId: 'pending',
+      operationId: 'op',
+      chunkIndex: 0,
+      attemptId: 0,
+      sourceIndices: [0, 1],
+    );
+    await store.commitChunk(
+      batchId: 'pending',
+      operationId: 'op',
+      ackPending: true,
+      outcomes: {0: 'imported', 1: 'needs_verification'},
+      photoIds: {0: 'photo0'},
+    );
+    expect(store.reports.single.chunkResolved('op'), isFalse);
+    expect(
+      await store.resolveChunk(
+        batchId: 'pending',
+        operationId: 'op',
+        outcomes: {0: 'failed', 1: 'imported'},
+        photoIds: {1: 'photo1'},
+      ),
+      isFalse,
+    );
+    expect(
+      await store.resolveChunk(
+        batchId: 'pending',
+        operationId: 'op',
+        outcomes: {0: 'imported', 1: 'imported'},
+        photoIds: {0: 'photo0', 1: 'photo1'},
+      ),
+      isTrue,
+    );
+    expect(store.reports.single.chunkResolved('op'), isTrue);
+    expect(store.reports.single.imported, 2);
+  });
 }

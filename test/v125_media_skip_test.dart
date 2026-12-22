@@ -28,6 +28,8 @@ void main() {
             'skipped': true,
             'matchedPhotoId': 'photo1',
             'skipCleanupState': 'staged_cleaned',
+            'matchedOriginalPath': '/private/photo',
+            'matchedOriginalSha256': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
           },
           {'index': 1, 'errorCode': 'permission_denied'},
         ],
@@ -47,6 +49,8 @@ void main() {
     expect(result.status, MediaImportStatus.partial);
     expect(result.skippedItems.single.index, 0);
     expect(result.skippedItems.single.matchedPhotoId, 'photo1');
+    expect(result.skippedItems.single.originalPath, '/private/photo');
+    expect(result.skippedItems.single.originalSha256, 'a' * 64);
     expect(result.failedItems, {1: 'permission_denied'});
     expect(result.sourceIndices, [4, 7]);
   });

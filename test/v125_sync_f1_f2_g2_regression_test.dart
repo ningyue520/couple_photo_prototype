@@ -75,6 +75,85 @@ void main() {
   });
 
   group('V12.5 B-Verification — F1 / F2 / G2 Regression & Layout', () {
+    testWidgets('F2: open EXIF modal hides when its photo leaves the library', (
+      tester,
+    ) async {
+      final library = AlbumLibraryStore(useDetailedStorage: false);
+      final interactions = MemoryInteractionStore(useDetailedStorage: false);
+      final store = CoupleSpaceStore(
+        initialMemberId: 'alice',
+        initialDeviceId: 'dev_modal_f2',
+        enableDiskPersistence: false,
+      );
+      await library.load();
+      await interactions.load();
+      await store.load();
+      final photo = PhotoItem(
+        id: 'modal_f2_photo',
+        assetPath: 'assets/test.jpg',
+        aspectHint: 'portrait',
+        dateLabel: '2026.12.22',
+        timeLabel: '12:00',
+        caption: '',
+      );
+      final album = library.createAlbum(
+        title: 'Private modal album',
+        initialPhotos: [photo],
+      );
+      final bridge = CoupleLibraryBridge(
+        libraryStore: library,
+        interactionStore: interactions,
+        coupleSpaceStore: store,
+      );
+      addTearDown(() {
+        bridge.dispose();
+        library.dispose();
+        interactions.dispose();
+        store.dispose();
+      });
+      final theme = AdaptivePhotoTheme.fallbackLight;
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showViewerExifDarkroomSheet(
+                context,
+                entry: LibraryPhotoEntry(album: album, photo: photo),
+                theme: theme,
+                whispers: const [],
+                coupleSpaceStore: store,
+                coupleLibraryBridge: bridge,
+              ),
+              child: const Text('Open EXIF'),
+            ),
+          ),
+        ),
+      ));
+      await tester.tap(find.text('Open EXIF'));
+      await tester.pumpAndSettle();
+      expect(find.text('Private modal album'), findsOneWidget);
+      await bridge.hidePhotoForMeOnly(
+        albumId: album.albumId,
+        photoId: photo.id,
+      );
+      await tester.pump();
+      expect(find.text('Private modal album'), findsNothing);
+      await bridge.hidePhotoForMeOnly(
+        albumId: album.albumId,
+        photoId: photo.id,
+        hidden: false,
+      );
+      await tester.pump();
+      expect(find.text('Private modal album'), findsOneWidget);
+      await library.deletePhotos(
+        albumId: album.albumId,
+        photoIds: [photo.id],
+        deleteLocalFiles: false,
+      );
+      await tester.pump();
+      expect(find.text('Private modal album'), findsNothing);
+    });
+
     testWidgets(
       'F1: year, location, personal favorite, mutual favorite, and single-card postcard baseline without saved filters or batch export',
       (tester) async {

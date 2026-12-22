@@ -337,12 +337,45 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     final bridge = widget.coupleLibraryBridge;
     if (bridge == null) return true;
     final library = bridge.libraryStore;
-    if (!library.isLoaded) return true;
+    if (!library.isLoaded || library.loadFailed || library.isStorageFrozen) {
+      return false;
+    }
     final photoId = widget.entry.photo.id;
     if (bridge.isPhotoHiddenForMe(photoId)) return false;
     final album = library.albumById(widget.entry.album.albumId);
     if (album == null) return false;
-    return album.photos.any((p) => p.id == photoId);
+    final photo = album.photos.where((p) => p.id == photoId).firstOrNull;
+    if (photo == null) return false;
+    if (!photo.assetPath.startsWith('sync://')) return true;
+    final store = widget.coupleSpaceStore ?? bridge.coupleSpaceStore;
+    final record = store.mergeEngine.photoForMedia(photoId);
+    final sharedAlbum = store.mergeEngine.albumForMedia(album.albumId);
+    return store.isPaired &&
+        !store.loadFailed &&
+        !store.isCurrentDeviceRevoked &&
+        !store.isOutboundSyncBlocked &&
+        record != null &&
+        record.albumId == album.albumId &&
+        record.layer == SpaceIsolationLayer.shared &&
+        sharedAlbum?.layer == SpaceIsolationLayer.shared &&
+        sharedAlbum?.isSealedSurprise == false &&
+        record.isVisibleTo(store.myMemberId);
+  }
+
+  void _onAuthorizationChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _attachAuthorizationListeners(ViewerExifDarkroomSheet target) {
+    target.coupleLibraryBridge?.libraryStore.addListener(_onAuthorizationChanged);
+    (target.coupleSpaceStore ?? target.coupleLibraryBridge?.coupleSpaceStore)
+        ?.addListener(_onAuthorizationChanged);
+  }
+
+  void _detachAuthorizationListeners(ViewerExifDarkroomSheet target) {
+    target.coupleLibraryBridge?.libraryStore.removeListener(_onAuthorizationChanged);
+    (target.coupleSpaceStore ?? target.coupleLibraryBridge?.coupleSpaceStore)
+        ?.removeListener(_onAuthorizationChanged);
   }
 
   void _onGuestLockChanged() {
@@ -379,6 +412,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
       if (!mounted ||
           epoch != _guestLockEpoch ||
           GuestShowcaseLockController.instance.locked ||
+          !_isPhotoStillAuthorizedAndPresent() ||
           widget.entry.photo.id != photoId) {
         return;
       }
@@ -413,11 +447,13 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     super.initState();
     _syncTimeFieldsFromPhoto(widget.entry.photo);
     GuestShowcaseLockController.instance.addListener(_onGuestLockChanged);
+    _attachAuthorizationListeners(widget);
   }
 
   @override
   void dispose() {
     GuestShowcaseLockController.instance.removeListener(_onGuestLockChanged);
+    _detachAuthorizationListeners(widget);
     super.dispose();
   }
 
@@ -433,6 +469,11 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
   @override
   void didUpdateWidget(covariant ViewerExifDarkroomSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.coupleLibraryBridge != widget.coupleLibraryBridge ||
+        oldWidget.coupleSpaceStore != widget.coupleSpaceStore) {
+      _detachAuthorizationListeners(oldWidget);
+      _attachAuthorizationListeners(widget);
+    }
     final PhotoItem oldPhoto = oldWidget.entry.photo;
     final PhotoItem nextPhoto = widget.entry.photo;
     if (oldPhoto != nextPhoto) {

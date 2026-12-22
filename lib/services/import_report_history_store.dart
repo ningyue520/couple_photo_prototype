@@ -51,6 +51,9 @@ class ImportReport {
   List<int> indicesFor(String op) =>
       List<int>.from(_chunk(_data, op)?['indices'] ?? const []);
   bool committed(String op) => _chunk(_data, op)?['committed'] == true;
+  bool chunkResolved(String op) =>
+      committed(op) &&
+      indicesFor(op).every((i) => _items[i]['state'] != _unknown);
   bool matches(String op, int? chunk, int? attempt, List<int> indices) {
     final c = _chunk(_data, op);
     return c != null &&
@@ -324,6 +327,56 @@ class ImportReportHistoryStore extends ChangeNotifier {
     final c = _chunk(b, operationId);
     if (c == null || c['committed'] != true) return false;
     c['ackPending'] = false;
+    return true;
+  });
+
+  Future<bool> resolveChunk({
+    required String batchId,
+    required String operationId,
+    required Map<int, String> outcomes,
+    Map<int, String> photoIds = const {},
+    Map<int, String> failureCodes = const {},
+  }) => _run((list) {
+    final batch = list.where((b) => b['batchId'] == batchId).firstOrNull;
+    if (batch == null) return false;
+    final chunk = _chunk(batch, operationId);
+    if (chunk == null ||
+        chunk['committed'] != true ||
+        chunk['ackPending'] != true) {
+      return false;
+    }
+    final indices = (chunk['indices'] as List).cast<int>();
+    if (outcomes.length != indices.length ||
+        !indices.every(outcomes.containsKey)) {
+      return false;
+    }
+    for (final i in indices) {
+      final state = outcomes[i];
+      if (state == null || !_states.contains(state) || state == _unknown) {
+        return false;
+      }
+      final item = batch['items'][i];
+      if (item['state'] != _unknown &&
+          (item['state'] != state ||
+              (photoIds[i] != null && item['photoId'] != photoIds[i]))) {
+        return false;
+      }
+      if ((state == 'imported' || state == 'exact_skipped') &&
+          !_id(photoIds[i])) {
+        return false;
+      }
+    }
+    for (final i in indices) {
+      if (batch['items'][i]['state'] != _unknown) continue;
+      final state = outcomes[i]!;
+      final code = failureCodes[i];
+      batch['items'][i] = <String, dynamic>{
+        'state': state,
+        if (state == 'imported' || state == 'exact_skipped')
+          'photoId': photoIds[i],
+        if (state == 'failed') 'code': _codes.contains(code) ? code : 'unknown',
+      };
+    }
     return true;
   });
 

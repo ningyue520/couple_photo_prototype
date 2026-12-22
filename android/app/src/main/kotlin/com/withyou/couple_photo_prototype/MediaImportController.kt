@@ -927,18 +927,25 @@ class MediaImportController(
             if (canExactSkipImport(isCapture, transcodedStill, stagedMotionMeta.mediaType,
                     MotionPhotoParser.isAnimatedGif(temporary) || MotionPhotoParser.isAnimatedWebp(temporary) ||
                         MotionPhotoParser.isAnimatedPng(temporary))) {
-                val match = withImportSharedAccess {
+                val digest: String = computedSha256
+                val skipped = withImportSharedAccess {
                     synchronized(mediaDeletionLock) {
-                        findExactImportMatch(photosDir, computedSha256, exactSkipCandidates)
+                        val match = findExactImportMatch(photosDir, digest, exactSkipCandidates)
+                            ?: return@synchronized null
+                        val matchedCandidate = exactSkipCandidates.filterIsInstance<Map<*, *>>().firstOrNull {
+                            it["photoId"] == match && it["sha256"] == digest && it["path"] is String
+                        } ?: return@synchronized itemError(index, "skip_identity_unavailable")
+                        // Keep deletion of the private staged copy inside the original's verification lock.
+                        for (file in listOf(temporary, stagingMotionVideo, stagingMotionTemp)) {
+                            if (file.exists() && !file.delete()) return@synchronized itemError(index, "skip_cleanup_failed")
+                        }
+                        mapOf("index" to index, "skipped" to true, "matchedPhotoId" to match,
+                            "skipCleanupState" to "staged_cleaned",
+                            "matchedOriginalPath" to (matchedCandidate["path"] as String),
+                            "matchedOriginalSha256" to digest)
                     }
                 }
-                if (match != null) {
-                    if (temporary.exists() && !temporary.delete()) return itemError(index, "skip_cleanup_failed")
-                    if (stagingMotionVideo.exists() && !stagingMotionVideo.delete()) return itemError(index, "skip_cleanup_failed")
-                    if (stagingMotionTemp.exists() && !stagingMotionTemp.delete()) return itemError(index, "skip_cleanup_failed")
-                    return mapOf("index" to index, "skipped" to true, "matchedPhotoId" to match,
-                        "skipCleanupState" to "staged_cleaned")
-                }
+                if (skipped != null) return skipped
             }
             val stagedThumb = try {
                 MediaFingerprintAndThumbEngine.getOrBuildThumbnail(
@@ -956,19 +963,27 @@ class MediaImportController(
             // 阶段 2（毫秒级短持 storageGate 共享锁）：原子提交主图与伴生视频到 user_photos/
             error = "commit_failed"
             withImportSharedAccess {
-                commitStagedFileIntoPhotosDir(candidateToCommit, finalFile)
-                committedPhoto = true
-                if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
-                    stagingMotionVideo.isFile &&
-                    stagingMotionVideo.length() > 0L
-                ) {
-                    try {
+                synchronized(mediaDeletionLock) {
+                    if (finalFile.exists() || finalMotionVideo.exists()) {
+                        throw java.io.IOException("Import destination already exists")
+                    }
+                    if (MotionPhotoParser.companionTempFile(finalFile).exists() ||
+                        File(photosDir, "${finalFile.name}.commit.part").exists() ||
+                        File(photosDir, "${finalMotionVideo.name}.commit.part").exists()) {
+                        throw java.io.IOException("Import destination already exists")
+                    }
+                    if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
+                        (!stagingMotionVideo.isFile || stagingMotionVideo.length() <= 0L)) {
+                        throw java.io.IOException("Motion companion is unavailable")
+                    }
+                    commitStagedFileIntoPhotosDir(candidateToCommit, finalFile)
+                    committedPhoto = true
+                    if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO) {
                         commitStagedFileIntoPhotosDir(stagingMotionVideo, finalMotionVideo)
+                        if (!finalMotionVideo.isFile || finalMotionVideo.length() <= 0L) {
+                            throw java.io.IOException("Motion companion is unavailable")
+                        }
                         committedMotion = true
-                    } catch (_: Throwable) {
-                        stagingMotionVideo.delete()
-                        finalMotionVideo.delete()
-                        committedMotion = false
                     }
                 }
             }
@@ -979,10 +994,11 @@ class MediaImportController(
                 capture.delete()
             }
 
-            val resolvedMotionMeta = if (committedMotion && finalMotionVideo.isFile) {
+            val resolvedMotionMeta = if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO) {
+                if (!committedMotion || !finalMotionVideo.isFile || finalMotionVideo.length() <= 0L) {
+                    throw java.io.IOException("Motion companion is unavailable")
+                }
                 stagedMotionMeta.copy(motionVideoPath = finalMotionVideo.absolutePath)
-            } else if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO) {
-                MotionPhotoParser.MotionMediaMetadata(MotionPhotoParser.MEDIA_TYPE_STILL)
             } else {
                 stagedMotionMeta
             }

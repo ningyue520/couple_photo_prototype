@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../utils/image_providers.dart';
 import '../models/duplicate_storage_models.dart';
 import 'diagnostic_log_service.dart';
+import 'duplicate_photo_merge_verifier.dart';
 import 'startup_digest_service.dart';
 
 part 'imported_photo_record.dart';
@@ -324,10 +325,34 @@ class AudioPickResult {
 }
 
 class SkippedImportItem {
-  const SkippedImportItem({required this.index, required this.matchedPhotoId});
+  const SkippedImportItem({
+    required this.index,
+    required this.matchedPhotoId,
+    this.originalPath,
+    this.originalSha256,
+  });
 
   final int index;
   final String matchedPhotoId;
+  final String? originalPath;
+  final String? originalSha256;
+
+  Future<bool> verifyOriginal({
+    required String currentPath,
+    required String? currentSha256,
+  }) async {
+    final path = originalPath;
+    final digest = originalSha256;
+    if (path == null ||
+        path != currentPath ||
+        digest == null ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest) ||
+        currentSha256?.toLowerCase() != digest) {
+      return false;
+    }
+    final verified = await defaultLocalMediaFileVerifier(path);
+    return verified.isHealthy && verified.sha256 == digest;
+  }
 }
 
 class MediaImportResult {
@@ -1435,6 +1460,8 @@ class MediaImportService {
           SkippedImportItem(
             index: index,
             matchedPhotoId: item['matchedPhotoId'] as String,
+            originalPath: item['matchedOriginalPath'] as String?,
+            originalSha256: item['matchedOriginalSha256'] as String?,
           ),
         );
       } else if (record is Map && error == null && item['skipped'] != true) {

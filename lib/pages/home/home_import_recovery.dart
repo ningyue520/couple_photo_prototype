@@ -144,6 +144,29 @@ extension _HomeImportRecovery on _HomeShellPageState {
             store.albumById(albumId) == null)) {
       return false;
     }
+    final existing = current();
+    if (batch.batchId != null &&
+        (existing == null ||
+            !existing.owns(op) ||
+            !listEquals(existing.indicesFor(op), batch.sourceIndices))) {
+      return false;
+    }
+    // A durable, resolved report remains valid after a later user deletion.
+    if (existing != null && existing.owns(op) && existing.chunkResolved(op)) {
+      if (!valid() ||
+          !await history.finishBatch(
+            batchId: id,
+            remainingOutcomes: const {},
+          ) ||
+          !valid() ||
+          !await service
+              .acknowledgeImport(op)
+              .catchError((Object _) => false)) {
+        return false;
+      }
+      return valid() &&
+          await history.markAcknowledged(batchId: id, operationId: op);
+    }
     for (final photo in batch.photos) {
       final i = photo.itemIndex;
       if (i == null || i < 0 || local.containsKey(i)) return false;
@@ -165,13 +188,25 @@ extension _HomeImportRecovery on _HomeShellPageState {
       }
     }
     for (final item in batch.skippedItems) {
+      final photo = albumId == null
+          ? null
+          : store
+                .albumById(albumId)
+                ?.photos
+                .where(
+                  (p) =>
+                      p.id == item.matchedPhotoId &&
+                      !p.isMotion &&
+                      p.motionVideoPath == null,
+                )
+                .firstOrNull;
       if (local.containsKey(item.index) ||
-          albumId == null ||
-          store
-                  .albumById(albumId)
-                  ?.photos
-                  .any((p) => p.id == item.matchedPhotoId && !p.isMotion) !=
-              true) {
+          photo == null ||
+          !await item.verifyOriginal(
+            currentPath: photo.assetPath,
+            currentSha256: photo.sha256,
+          ) ||
+          !valid()) {
         return false;
       }
       local[item.index] = 'exact_skipped';
@@ -215,7 +250,24 @@ extension _HomeImportRecovery on _HomeShellPageState {
         batch.batchId != null && !listEquals(indices, batch.sourceIndices)) {
       return false;
     }
-    if (!report.committed(op)) {
+    if (batch.batchId != null &&
+        (local.length != indices.length ||
+            local.containsValue('needs_verification'))) {
+      return false;
+    }
+    if (report.committed(op)) {
+      if (!await history.resolveChunk(
+        batchId: id,
+        operationId: op,
+        outcomes: {for (final e in local.entries) indices[e.key]: e.value},
+        photoIds: {for (final e in photos.entries) indices[e.key]: e.value},
+        failureCodes: {
+          for (final e in batch.failedItems.entries) indices[e.key]: e.value,
+        },
+      )) {
+        return false;
+      }
+    } else {
       if (!await history.commitChunk(
         batchId: id,
         operationId: op,
@@ -229,9 +281,6 @@ extension _HomeImportRecovery on _HomeShellPageState {
         return false;
       }
     }
-    if (local.containsValue('needs_verification') && batch.batchId != null) {
-      return false;
-    }
     if (!valid() ||
         !await history.finishBatch(batchId: id, remainingOutcomes: const {}) ||
         !valid()) {
@@ -243,13 +292,21 @@ extension _HomeImportRecovery on _HomeShellPageState {
       if (target == null ||
           !_hasSharedRecoveryAuthorization(report.targetAlbumId) ||
           local.length != indices.length ||
-          !batch.photos.every((record) => target.photos.any(
-            (p) => p.id == record.stablePhotoId && p.assetPath == record.path,
-          )) ||
-          !batch.skippedItems.every((item) => target.photos.any(
-            (p) => p.id == item.matchedPhotoId && !p.isMotion &&
-                p.motionVideoPath == null,
-          ))) {
+          !batch.photos.every(
+            (record) => target.photos.any(
+              (p) => p.id == record.stablePhotoId && p.assetPath == record.path,
+            ),
+          ) ||
+          !batch.skippedItems.every(
+            (item) => target.photos.any(
+              (p) =>
+                  p.id == item.matchedPhotoId &&
+                  !p.isMotion &&
+                  p.motionVideoPath == null &&
+                  p.assetPath == item.originalPath &&
+                  p.sha256?.toLowerCase() == item.originalSha256,
+            ),
+          )) {
         return false;
       }
     }
@@ -603,7 +660,8 @@ extension _HomeImportRecovery on _HomeShellPageState {
           theme: theme,
         );
       }
-      if (targetAlbumId == null || !mounted ||
+      if (targetAlbumId == null ||
+          !mounted ||
           GuestShowcaseLockController.instance.locked) {
         return;
       }
