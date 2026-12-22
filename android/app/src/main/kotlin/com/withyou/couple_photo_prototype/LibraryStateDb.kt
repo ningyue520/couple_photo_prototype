@@ -816,17 +816,18 @@ class LibraryStateDb(context: Context) : SQLiteOpenHelper(
                 db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { }
             } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
-            if (forceDeleteOnError) {
-                try {
-                    close()
-                } catch (_: Throwable) {
-                }
-                try {
-                    appContext.deleteDatabase(LibraryStateWalSpec.DB_NAME)
-                } catch (_: Throwable) {
-                }
+        } catch (error: Throwable) {
+            if (!forceDeleteOnError) throw error
+            try {
+                close()
+            } catch (_: Throwable) {
             }
+            val deleted = try {
+                appContext.deleteDatabase(LibraryStateWalSpec.DB_NAME)
+            } catch (_: Throwable) {
+                false
+            }
+            if (!deleted) throw IllegalStateException("WAL cleanup incomplete", error)
         }
     }
 

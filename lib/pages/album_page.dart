@@ -1084,7 +1084,8 @@ class _AlbumPageState extends State<AlbumPage> {
         lockTargetAlbum: true,
         enableBackgroundImport: true,
       );
-      if (result == null || result.queuedInBackground || result.records.isEmpty || !mounted) {
+      if (result == null || result.queuedInBackground || result.records.isEmpty ||
+          !mounted || GuestShowcaseLockController.instance.locked) {
         return;
       }
       final store = widget.libraryStore;
@@ -1109,7 +1110,7 @@ class _AlbumPageState extends State<AlbumPage> {
           V3HapticsBridge.trigger('heart_bloom');
         }
       } catch (error) {
-        if (!mounted) return;
+        if (!mounted || GuestShowcaseLockController.instance.locked) return;
         GlassToast.show(
           context,
           _describeTrashFailure(error, fallback: '收录照片失败，请稍后重试'),

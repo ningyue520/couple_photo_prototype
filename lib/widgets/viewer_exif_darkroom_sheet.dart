@@ -290,20 +290,39 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     final apply = widget.onApplyDateCity;
     if (_calibrating ||
         apply == null ||
-        GuestShowcaseLockController.instance.locked) {
+        GuestShowcaseLockController.instance.locked ||
+        !_isPhotoStillAuthorizedAndPresent()) {
       return;
     }
     final epoch = _guestLockEpoch;
+    final authorizationEpoch = _authorizationEpoch;
     final photo = _committed ?? widget.entry.photo;
+    final bridge = widget.coupleLibraryBridge;
+    final store = widget.coupleSpaceStore ?? bridge?.coupleSpaceStore;
+    bool canEdit() =>
+        mounted &&
+        epoch == _guestLockEpoch &&
+        authorizationEpoch == _authorizationEpoch &&
+        !GuestShowcaseLockController.instance.locked &&
+        widget.entry.photo.id == photo.id &&
+        _isPhotoStillAuthorizedAndPresent();
     final updated = await showPhotoDateCityEditSheet(
       context,
       theme: widget.theme,
       photos: [photo],
       onApply: apply,
+      canEdit: canEdit,
+      accessChanges: Listenable.merge([
+        GuestShowcaseLockController.instance,
+        if (bridge != null) bridge.libraryStore,
+        if (store != null) store,
+      ]),
     );
     if (!mounted ||
         epoch != _guestLockEpoch ||
+        authorizationEpoch != _authorizationEpoch ||
         GuestShowcaseLockController.instance.locked ||
+        !_isPhotoStillAuthorizedAndPresent() ||
         widget.entry.photo.id != photo.id ||
         updated == null) {
       return;
@@ -332,6 +351,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
   bool _calibrating = false;
   bool _retryingMotion = false;
   int _guestLockEpoch = 0;
+  int _authorizationEpoch = 0;
 
   bool _isPhotoStillAuthorizedAndPresent() {
     final bridge = widget.coupleLibraryBridge;
@@ -363,7 +383,31 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
   }
 
   void _onAuthorizationChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (!_isPhotoStillAuthorizedAndPresent()) _authorizationEpoch++;
+    setState(() {});
+  }
+
+  Widget _guardPicker(Widget? child, int lockEpoch, int authorizationEpoch) {
+    final bridge = widget.coupleLibraryBridge;
+    final store = widget.coupleSpaceStore ?? bridge?.coupleSpaceStore;
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        GuestShowcaseLockController.instance,
+        if (bridge != null) bridge.libraryStore,
+        if (store != null) store,
+      ]),
+      builder: (context, _) {
+        if (!mounted ||
+            GuestShowcaseLockController.instance.locked ||
+            lockEpoch != _guestLockEpoch ||
+            authorizationEpoch != _authorizationEpoch ||
+            !_isPhotoStillAuthorizedAndPresent()) {
+          return const SizedBox.shrink();
+        }
+        return child ?? const SizedBox.shrink();
+      },
+    );
   }
 
   void _attachAuthorizationListeners(ViewerExifDarkroomSheet target) {
@@ -532,10 +576,12 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     final onCalibrate = widget.onCalibrateTakenAt;
     if (_calibrating ||
         onCalibrate == null ||
-        GuestShowcaseLockController.instance.locked) {
+        GuestShowcaseLockController.instance.locked ||
+        !_isPhotoStillAuthorizedAndPresent()) {
       return;
     }
     final epoch = _guestLockEpoch;
+    final authorizationEpoch = _authorizationEpoch;
     final String targetPhotoId = widget.entry.photo.id;
     final DateTime initialDateTime = _displayedDateTime;
     final DateTime clampedInitialDate = _clampCalendarDate(initialDateTime);
@@ -549,10 +595,14 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
         lastDate: _maxCalendarDate,
         confirmText: '下一步',
         cancelText: '取消',
+        builder: (context, child) =>
+            _guardPicker(child, epoch, authorizationEpoch),
       );
       if (!mounted ||
           epoch != _guestLockEpoch ||
+          authorizationEpoch != _authorizationEpoch ||
           GuestShowcaseLockController.instance.locked ||
+          !_isPhotoStillAuthorizedAndPresent() ||
           pickedDate == null ||
           widget.entry.photo.id != targetPhotoId) {
         return;
@@ -562,10 +612,14 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
         initialTime: TimeOfDay.fromDateTime(initialDateTime),
         confirmText: '校准保存',
         cancelText: '跳过时间',
+        builder: (context, child) =>
+            _guardPicker(child, epoch, authorizationEpoch),
       );
       if (!mounted ||
           epoch != _guestLockEpoch ||
+          authorizationEpoch != _authorizationEpoch ||
           GuestShowcaseLockController.instance.locked ||
+          !_isPhotoStillAuthorizedAndPresent() ||
           widget.entry.photo.id != targetPhotoId) {
         return;
       }
@@ -579,7 +633,9 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
       await onCalibrate(nextDt);
       if (!mounted ||
           epoch != _guestLockEpoch ||
+          authorizationEpoch != _authorizationEpoch ||
           GuestShowcaseLockController.instance.locked ||
+          !_isPhotoStillAuthorizedAndPresent() ||
           widget.entry.photo.id != targetPhotoId) {
         return;
       }

@@ -134,6 +134,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   bool _hideImported = false;
   int _nextOffset = 0;
   int _loadEpoch = 0;
+  int _guestEpoch = 0;
 
   List<LocalMediaBucket> _buckets = const <LocalMediaBucket>[];
   String _selectedBucketId = LocalMediaBucket.allBucketId;
@@ -179,7 +180,12 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   }
 
   void _onGuestLockChanged() {
-    if (mounted) setState(() {});
+    _guestEpoch++;
+    if (!mounted) return;
+    setState(() => _pendingDraftImport = null);
+    if (!GuestShowcaseLockController.instance.locked) {
+      unawaited(_checkPendingImports());
+    }
   }
 
   @override
@@ -317,11 +323,16 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   }
 
   Future<void> _checkPendingImports() async {
+    final guestEpoch = _guestEpoch;
     final scan = await MediaImportService.instance.listPendingImportsDetailed();
-    if (!mounted || scan.readFailed) return;
+    if (!mounted || scan.readFailed || guestEpoch != _guestEpoch ||
+        GuestShowcaseLockController.instance.locked) {
+      return;
+    }
     final activePaths = widget.libraryStore.collectAllActiveMediaPaths();
     MediaImportResult? draft;
     for (final batch in scan.batches) {
+      if (batch.batchId != null) continue;
       final batchOpId = batch.operationId?.trim();
       if (batchOpId == null || batchOpId.isEmpty || batch.photos.isEmpty) {
         continue;
@@ -541,7 +552,8 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   }
 
   Future<void> _fallbackToSystemPicker() async {
-    if (_importing) return;
+    if (_importing || GuestShowcaseLockController.instance.locked) return;
+    final guestEpoch = _guestEpoch;
     V3HapticsBridge.trigger('light_tap');
     setState(() {
       _importing = true;
@@ -552,7 +564,10 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
       final result = await MediaImportService.instance.pickPhotosDetailed(
         spaceSaver: widget.libraryStore.spaceSaverEnabled,
       );
-      if (!mounted) return;
+      if (!mounted || guestEpoch != _guestEpoch ||
+          GuestShowcaseLockController.instance.locked) {
+        return;
+      }
       _handleImportResult(result);
     } finally {
       _detachProgressStream();
@@ -567,6 +582,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
 
   Future<void> _confirmImportSelected() async {
     if (GuestShowcaseLockController.instance.locked) return;
+    final guestEpoch = _guestEpoch;
     if (_importing || _selectedIds.isEmpty) return;
     V3HapticsBridge.trigger('glass_switch');
     final uris = _selectedIds
@@ -621,7 +637,10 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
         spaceSaver: widget.libraryStore.spaceSaverEnabled,
         maxCount: MediaImportService.maxImportBatchSize,
       );
-      if (!mounted) return;
+      if (!mounted || guestEpoch != _guestEpoch ||
+          GuestShowcaseLockController.instance.locked) {
+        return;
+      }
       _handleImportResult(result);
     } finally {
       _detachProgressStream();
@@ -636,7 +655,10 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
 
   void _recoverDraftImport() {
     final draft = _pendingDraftImport;
-    if (draft == null || draft.photos.isEmpty || _importing) return;
+    if (GuestShowcaseLockController.instance.locked ||
+        draft == null || draft.photos.isEmpty || _importing) {
+      return;
+    }
     V3HapticsBridge.trigger('glass_switch');
     final albumId = _ensureTargetAlbumId();
     if (ModalRoute.of(context)?.isCurrent == true) {
@@ -650,6 +672,7 @@ class _LocalMediaPickerPageState extends State<LocalMediaPickerPage>
   }
 
   void _handleImportResult(MediaImportResult result) {
+    if (GuestShowcaseLockController.instance.locked) return;
     final message = formatImportStatusMessage(result);
     if (message != null && mounted) {
       GlassToast.show(

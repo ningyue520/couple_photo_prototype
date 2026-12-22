@@ -356,7 +356,8 @@ extension _HomeCreation on _HomeShellPageState {
       lockTargetAlbum: lockTargetAlbum,
       enableBackgroundImport: true,
     );
-    if (result == null || result.queuedInBackground || result.records.isEmpty || !mounted) {
+    if (result == null || result.queuedInBackground || result.records.isEmpty ||
+        !mounted || GuestShowcaseLockController.instance.locked) {
       return;
     }
     final store = widget.libraryStore;
@@ -384,7 +385,7 @@ extension _HomeCreation on _HomeShellPageState {
         V3HapticsBridge.trigger('heart_bloom');
       }
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || GuestShowcaseLockController.instance.locked) return;
       GlassToast.show(
         context,
         _describeTrashFailure(error, fallback: '收录照片失败，请稍后重试'),
@@ -413,7 +414,10 @@ extension _HomeCreation on _HomeShellPageState {
       libraryStore: widget.libraryStore,
       initialAlbumId: _resolvePreferredImportAlbumId(),
     );
-    if (result == null || result.records.isEmpty || !mounted) return;
+    if (result == null || result.records.isEmpty || !mounted ||
+        GuestShowcaseLockController.instance.locked) {
+      return;
+    }
     final store = widget.libraryStore;
     final String? safeTargetId = store.albumById(result.targetAlbumId) != null
         ? result.targetAlbumId
@@ -473,7 +477,7 @@ extension _HomeCreation on _HomeShellPageState {
         );
       }
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || GuestShowcaseLockController.instance.locked) return;
       GlassToast.show(
         context,
         _describeTrashFailure(error, fallback: '导入今日拍摄照片失败，请稍后重试'),
@@ -497,7 +501,7 @@ extension _HomeCreation on _HomeShellPageState {
   Future<void> _runQuickCaptureFlowLocked(AdaptivePhotoTheme theme) async {
     final service = MediaImportService.instance;
     final result = await service.capturePhotoDetailed();
-    if (!mounted) return;
+    if (!mounted || GuestShowcaseLockController.instance.locked) return;
     final message = formatImportStatusMessage(result);
     if (message != null) {
       GlassToast.show(
@@ -524,7 +528,7 @@ extension _HomeCreation on _HomeShellPageState {
     }
     if (targetAlbumId == null ||
         store.albumById(targetAlbumId) == null ||
-        !mounted) {
+        !mounted || GuestShowcaseLockController.instance.locked) {
       return;
     }
     try {
@@ -539,7 +543,7 @@ extension _HomeCreation on _HomeShellPageState {
         V3HapticsBridge.trigger('heart_bloom');
       }
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || GuestShowcaseLockController.instance.locked) return;
       GlassToast.show(
         context,
         _describeTrashFailure(error, fallback: '保存拍摄照片失败，请稍后重试'),

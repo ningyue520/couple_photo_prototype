@@ -19,15 +19,40 @@ Future<List<PhotoItem>?> showPhotoDateCityEditSheet(
   required AdaptivePhotoTheme theme,
   required List<PhotoItem> photos,
   required ApplyPhotoDateCity onApply,
+  Listenable? accessChanges,
+  bool Function()? canEdit,
 }) {
   if (photos.isEmpty) return Future.value();
   final selection = List<PhotoItem>.unmodifiable(photos);
+  Future<List<PhotoItem>> applyIfAuthorized(
+    List<PhotoItem> selected,
+    PhotoDateCityEdit edit,
+  ) {
+    if (canEdit != null && !canEdit()) {
+      throw StateError('Photo access changed');
+    }
+    return onApply(selected, edit);
+  }
+
+  Widget editor() => _Editor(
+    photos: selection,
+    onApply: applyIfAuthorized,
+    theme: theme,
+    accessChanges: accessChanges,
+    canEdit: canEdit,
+  );
   return showGalleryModalSheet<List<PhotoItem>>(
     context: context,
     theme: theme,
     title: '拍摄日期与城市',
     maxHeightFactor: 0.85,
-    builder: (_) => _Editor(photos: selection, onApply: onApply, theme: theme),
+    builder: (_) => accessChanges == null
+        ? editor()
+        : ListenableBuilder(
+            listenable: accessChanges,
+            builder: (context, _) =>
+                canEdit?.call() == false ? const SizedBox.shrink() : editor(),
+          ),
   );
 }
 
@@ -36,10 +61,14 @@ class _Editor extends StatefulWidget {
     required this.photos,
     required this.onApply,
     required this.theme,
+    this.accessChanges,
+    this.canEdit,
   });
   final List<PhotoItem> photos;
   final ApplyPhotoDateCity onApply;
   final AdaptivePhotoTheme theme;
+  final Listenable? accessChanges;
+  final bool Function()? canEdit;
   @override
   State<_Editor> createState() => _EditorState();
 }
@@ -66,6 +95,14 @@ class _EditorState extends State<_Editor> {
       ),
       firstDate: DateTime(1900),
       lastDate: DateTime(2100, 12, 31),
+      builder: (context, child) => widget.accessChanges == null
+          ? child ?? const SizedBox.shrink()
+          : ListenableBuilder(
+              listenable: widget.accessChanges!,
+              builder: (context, _) => widget.canEdit?.call() == false
+                  ? const SizedBox.shrink()
+                  : child ?? const SizedBox.shrink(),
+            ),
     );
     if (mounted && picked != null) setState(() => day = picked);
   }

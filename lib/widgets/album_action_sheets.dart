@@ -6,6 +6,7 @@ import '../models/album_model.dart';
 import '../services/album_library_store.dart';
 import '../services/album_order_helper.dart';
 import '../services/background_import_coordinator.dart';
+import '../services/guest_showcase_lock_controller.dart';
 import '../services/import_triage_store.dart';
 import '../services/media_import_service.dart';
 import '../theme/app_theme.dart';
@@ -507,9 +508,11 @@ Future<bool> saveImportedPhotos(
   AdaptivePhotoTheme? theme,
   ImportTriageStore? triageStore,
 }) async {
+  if (GuestShowcaseLockController.instance.locked) return false;
   try {
     await store.flushChanges();
-    if (!store.isLoaded ||
+    if (GuestShowcaseLockController.instance.locked ||
+        !store.isLoaded ||
         store.loadFailed ||
         store.isStorageFrozen ||
         store.hasUnpersistedChanges ||
@@ -524,7 +527,7 @@ Future<bool> saveImportedPhotos(
       throw StateError('Missing an imported photo reference');
     }
   } catch (_) {
-    if (context.mounted) {
+    if (context.mounted && !GuestShowcaseLockController.instance.locked) {
       GlassToast.show(
         context,
         '照片尚未保存，可从「继续上次导入」重试。',
@@ -551,7 +554,8 @@ Future<bool> saveImportedPhotos(
   for (final entry in groupedByOp.entries) {
     final opId = entry.key;
     final opRecords = entry.value;
-    if (store.hasUnpersistedChanges ||
+    if (GuestShowcaseLockController.instance.locked ||
+        store.hasUnpersistedChanges ||
         store.isStorageFrozen ||
         store.lastPersistenceErrorNotifier.value != null ||
         BackgroundImportCoordinator.instance.hasActiveOrQueuedWork) {
@@ -599,6 +603,10 @@ Future<bool> saveImportedPhotos(
       }
     }
 
+    if (GuestShowcaseLockController.instance.locked) {
+      allConfirmed = false;
+      break;
+    }
     final acked = await MediaImportService.instance
         .acknowledgeImport(opId)
         .catchError((Object _) => false);

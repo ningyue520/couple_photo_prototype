@@ -112,6 +112,8 @@ void main() {
         store.dispose();
       });
       final theme = AdaptivePhotoTheme.fallbackLight;
+      var calibrationCalls = 0;
+      var editCalls = 0;
       await tester.pumpWidget(MaterialApp(
         home: Scaffold(
           body: Builder(
@@ -123,6 +125,18 @@ void main() {
                 whispers: const [],
                 coupleSpaceStore: store,
                 coupleLibraryBridge: bridge,
+                onApplyDateCity: (photos, edit) {
+                  editCalls++;
+                  return library.batchUpdatePhotoDateAndCity(photos, edit);
+                },
+                onCalibrateTakenAt: (time) async {
+                  calibrationCalls++;
+                  library.updatePhotoTakenAt(
+                    album.albumId,
+                    photo.id,
+                    time.millisecondsSinceEpoch,
+                  );
+                },
               ),
               child: const Text('Open EXIF'),
             ),
@@ -132,18 +146,53 @@ void main() {
       await tester.tap(find.text('Open EXIF'));
       await tester.pumpAndSettle();
       expect(find.text('Private modal album'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('darkroom_calibrate_time_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('下一步'), findsOneWidget);
       await bridge.hidePhotoForMeOnly(
         albumId: album.albumId,
         photoId: photo.id,
       );
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.text('下一步'), findsNothing);
+      expect(find.text('校准保存'), findsNothing);
+      expect(calibrationCalls, 0);
       expect(find.text('Private modal album'), findsNothing);
       await bridge.hidePhotoForMeOnly(
         albumId: album.albumId,
         photoId: photo.id,
         hidden: false,
       );
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.text('下一步'), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('Private modal album'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('darkroom_taken_at_text')));
+      await tester.pumpAndSettle();
+      expect(find.text('选择拍摄日期'), findsOneWidget);
+      await tester.tap(find.text('选择拍摄日期'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DatePickerDialog), findsOneWidget);
+      await bridge.hidePhotoForMeOnly(
+        albumId: album.albumId,
+        photoId: photo.id,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(DatePickerDialog), findsNothing);
+      expect(editCalls, 0);
+      await bridge.hidePhotoForMeOnly(
+        albumId: album.albumId,
+        photoId: photo.id,
+        hidden: false,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(DatePickerDialog), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('选择拍摄日期'), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
       expect(find.text('Private modal album'), findsOneWidget);
       await library.deletePhotos(
         albumId: album.albumId,
