@@ -46,6 +46,8 @@ class PartnerDeviceDeliveryCheck {
     required this.inconclusive,
     required this.checkedCount,
     required this.confirmedCount,
+    this.results = const <String, PhotoDelivery>{},
+    this.checkOrder = 0,
   });
 
   final String peerId;
@@ -53,7 +55,29 @@ class PartnerDeviceDeliveryCheck {
   final bool inconclusive;
   final int checkedCount;
   final int confirmedCount;
+  final Map<String, PhotoDelivery> results;
+  final int checkOrder;
 }
+
+class _DeliveryRefreshCoordinator {
+  int activeCount = 0;
+  int checkOrderSeq = 0;
+  final Map<String, int> peerRequestSeq = <String, int>{};
+  Future<void> commitTail = Future<void>.value();
+
+  int nextSeqForPeer(String peerId) {
+    final next = (peerRequestSeq[peerId] ?? 0) + 1;
+    peerRequestSeq[peerId] = next;
+    return next;
+  }
+
+  bool isLatestForPeer(String peerId, int seq) => peerRequestSeq[peerId] == seq;
+
+  int nextCheckOrder() => ++checkOrderSeq;
+}
+
+final Expando<_DeliveryRefreshCoordinator> _deliveryCoordinatorByBridge =
+    Expando<_DeliveryRefreshCoordinator>('couple_library_delivery_coord');
 
 /// Unified per-device and union delivery summary shared by Sync Center, EXIF
 /// darkroom sheet, and Transfer Queue sheet.
@@ -360,6 +384,26 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
     return _lastDeliveryCheckByPeer[clean];
   }
 
+  _DeliveryRefreshCoordinator get _deliveryCoordinator {
+    final existing = _deliveryCoordinatorByBridge[this];
+    if (existing != null) return existing;
+    final created = _DeliveryRefreshCoordinator();
+    _deliveryCoordinatorByBridge[this] = created;
+    return created;
+  }
+
+  Future<T> _runSerializedDeliveryCommit<T>(
+    _DeliveryRefreshCoordinator coord,
+    Future<T> Function() action,
+  ) {
+    final prev = coord.commitTail;
+    final done = Completer<void>();
+    coord.commitTail = done.future;
+    return prev.then((_) => action()).whenComplete(() {
+      if (!done.isCompleted) done.complete();
+    });
+  }
+
   /// Call on explicit refresh. A null response means no scoped evidence.
   /// When [targetPeerId] is provided, queries ONLY that authorized online
   /// device and never falls back to another peer.
@@ -367,13 +411,14 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
     Iterable<String> ids, {
     String? targetPeerId,
   }) async {
-    if (_refreshingDelivery) return null;
+    final coord = _deliveryCoordinator;
+    coord.activeCount++;
     _refreshingDelivery = true;
     try {
       return await _refreshDelivery(ids, targetPeerId: targetPeerId);
     } finally {
-      _pendingPhotoEvidence.clear();
-      _refreshingDelivery = false;
+      coord.activeCount--;
+      _refreshingDelivery = coord.activeCount > 0;
     }
   }
 
@@ -383,40 +428,114 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
   }) async {
     final store = coupleSpaceStore;
     final lan = store.activeTransport;
-    if (_disposed || lan is! LanRealtimeTransport) return null;
-    final peer = _resolveBoundPartnerPeerId(lan, targetPeerId: targetPeerId);
-    if (peer == null) return null;
+    if (_disposed || !_refreshingDelivery || lan is! LanRealtimeTransport) {
+      return null;
+    }
+    final coord = _deliveryCoordinator;
     final startSpaceId = store.space.spaceId;
     final startPartnerMemberId = store.space.partner?.memberId ?? '';
-    final session = await lan.partnerProofSession(peer);
-    if (session == null) return null;
-    bool current() =>
+
+    bool authorizedPeerScope(String candidatePeer) =>
         !_disposed &&
         store.isPaired &&
+        !store.loadFailed &&
+        !store.isStorageFrozen &&
+        !store.isCurrentDeviceRevoked &&
+        !store.isOutboundSyncBlocked &&
+        libraryStore.isLoaded &&
+        !libraryStore.loadFailed &&
+        !libraryStore.isStorageFrozen &&
         store.space.spaceId == startSpaceId &&
         (store.space.partner?.memberId ?? '') == startPartnerMemberId &&
+        !store.mergeEngine.isDeviceRevoked(candidatePeer) &&
+        store.space.partner?.devices.any(
+              (d) => d.deviceId.trim() == candidatePeer,
+            ) ==
+            true;
+
+    bool currentConnected(String candidatePeer) =>
+        authorizedPeerScope(candidatePeer) &&
         identical(lan, store.activeTransport) &&
-        _resolveBoundPartnerPeerId(lan, targetPeerId: peer) == peer;
-    if (!current()) return null;
+        _resolveBoundPartnerPeerId(lan, targetPeerId: candidatePeer) ==
+            candidatePeer;
+
+    final queriedPhotoIds = <String>[];
+    final seenPhotoIds = <String>{};
+    final origKeyByPhoto = <String, String>{};
+    final motionKeyByPhoto = <String, String>{};
     final targets = <String, String>{};
     final items = <({String key, String blobHash, SyncBlobTier tier})>[];
     for (final id in ids) {
       final r = _deliveryRecord(id);
       if (r == null) continue;
+      if (seenPhotoIds.add(r.photoId)) {
+        queriedPhotoIds.add(r.photoId);
+      }
       for (final t in [
         SyncBlobTier.original,
         if (r.isMotionPhoto) SyncBlobTier.motion,
       ]) {
         final hash = t == SyncBlobTier.original ? r.sha256 : r.motionBlobHash;
         final key = _deliveryKey(r, t);
-        if (targets.containsKey(key) || !LanAddressGuard.isValidBlobHash(hash)) {
+        if (!LanAddressGuard.isValidBlobHash(hash)) {
+          continue;
+        }
+        if (t == SyncBlobTier.original) {
+          origKeyByPhoto[r.photoId] = key;
+        } else {
+          motionKeyByPhoto[r.photoId] = key;
+        }
+        if (targets.containsKey(key)) {
           continue;
         }
         targets[key] = r.photoId;
         items.add((key: key, blobHash: hash, tier: t));
       }
     }
+
+    final peer = _resolveBoundPartnerPeerId(lan, targetPeerId: targetPeerId);
+    if (peer == null) {
+      final cleanTarget = targetPeerId?.trim() ?? '';
+      if (cleanTarget.isNotEmpty &&
+          queriedPhotoIds.isNotEmpty &&
+          authorizedPeerScope(cleanTarget)) {
+        coord.nextSeqForPeer(cleanTarget);
+        _lastDeliveryCheckByPeer[cleanTarget] = PartnerDeviceDeliveryCheck(
+          peerId: cleanTarget,
+          checkedAtMs: store.currentNowMs(),
+          inconclusive: true,
+          checkedCount: queriedPhotoIds.length,
+          confirmedCount: 0,
+          checkOrder: coord.nextCheckOrder(),
+        );
+      }
+      return null;
+    }
+
     if (items.isEmpty) return {};
+
+    final reqSeq = coord.nextSeqForPeer(peer);
+    bool isLatest() => coord.isLatestForPeer(peer, reqSeq);
+
+    void recordInconclusive(int checkedAtMs) {
+      if (!isLatest() || !authorizedPeerScope(peer)) return;
+      _lastDeliveryCheckByPeer[peer] = PartnerDeviceDeliveryCheck(
+        peerId: peer,
+        checkedAtMs: checkedAtMs,
+        inconclusive: true,
+        checkedCount: queriedPhotoIds.length,
+        confirmedCount: 0,
+        checkOrder: coord.nextCheckOrder(),
+      );
+    }
+
+    final session = await lan.partnerProofSession(peer);
+    if (!isLatest()) return null;
+    if (session == null || !currentConnected(peer)) {
+      recordInconclusive(store.currentNowMs());
+      return null;
+    }
+
     final reply = await lan.queryPeerRecoverableBlobs(
       peerId: peer,
       items: items,
@@ -425,50 +544,103 @@ extension PhotoDeliveryBridge on CoupleLibraryBridge {
       timeout: const Duration(seconds: 30),
     );
     final now = store.currentNowMs();
-    if (reply == null ||
-        session != await lan.partnerProofSession(peer) ||
-        !current()) {
-      if (current()) {
-        _lastDeliveryCheckByPeer[peer] = PartnerDeviceDeliveryCheck(
-          peerId: peer,
-          checkedAtMs: now,
-          inconclusive: true,
-          checkedCount: targets.values.toSet().length,
-          confirmedCount: 0,
-        );
-      }
+    if (!isLatest()) return null;
+
+    final bool missingKey =
+        reply == null || items.any((item) => !reply.containsKey(item.key));
+    final afterReplySession = await lan.partnerProofSession(peer);
+    if (!isLatest()) return null;
+    if (missingKey ||
+        afterReplySession != session ||
+        !currentConnected(peer)) {
+      recordInconclusive(now);
       return null;
     }
-    final updates = <String, int>{};
-    for (final item in items) {
-      final r = _deliveryRecord(targets[item.key]!);
-      if (r != null &&
-          _deliveryKey(r, item.tier) == item.key &&
-          reply[item.key] == true) {
-        updates[_deviceKey(peer, item.key)] = now;
-      }
-    }
-    if (updates.isNotEmpty) {
-      _pendingPhotoEvidence.addAll(updates);
-      if (!await store.flushChanges() ||
-          session != await lan.partnerProofSession(peer) ||
-          !current() ||
-          _pendingPhotoEvidence.isEmpty) {
+
+    return _runSerializedDeliveryCommit(coord, () async {
+      if (!isLatest()) return null;
+      if (!currentConnected(peer)) {
+        recordInconclusive(now);
         return null;
       }
-      _savedPhotoEvidence.addAll(updates);
-    }
-    final queriedIds = targets.values.toSet();
-    final resultMap = <String, PhotoDelivery>{
-      for (final id in queriedIds) id: ?photoDelivery(id, peerId: peer),
-    };
-    _lastDeliveryCheckByPeer[peer] = PartnerDeviceDeliveryCheck(
-      peerId: peer,
-      checkedAtMs: now,
-      inconclusive: false,
-      checkedCount: queriedIds.length,
-      confirmedCount: resultMap.values.where((d) => d.fullySaved).length,
-    );
-    return resultMap;
+
+      final roundResults = <String, PhotoDelivery>{};
+      final updates = <String, int>{};
+      for (final photoId in queriedPhotoIds) {
+        final r = _deliveryRecord(photoId);
+        if (r == null || r.photoId != photoId) continue;
+
+        final origKey = origKeyByPhoto[photoId];
+        final origMatches =
+            origKey != null && _deliveryKey(r, SyncBlobTier.original) == origKey;
+        final origOk = origMatches && reply[origKey] == true;
+
+        final requiresMotion = r.isMotionPhoto;
+        final motionKey = motionKeyByPhoto[photoId];
+        final motionMatches =
+            requiresMotion &&
+            motionKey != null &&
+            _deliveryKey(r, SyncBlobTier.motion) == motionKey;
+        final motionOk = motionMatches && reply[motionKey] == true;
+
+        roundResults[photoId] = (
+          originalAtMs: origOk ? now : null,
+          motionAtMs: requiresMotion && motionOk ? now : null,
+          requiresMotion: requiresMotion,
+        );
+
+        if (!requiresMotion) {
+          if (origOk) {
+            updates[_deviceKey(peer, origKey)] = now;
+          }
+        } else if (origOk && motionOk) {
+          updates[_deviceKey(peer, origKey)] = now;
+          updates[_deviceKey(peer, motionKey)] = now;
+        } else if (origOk) {
+          final existingHist = photoDelivery(photoId, peerId: peer);
+          if (existingHist == null || !existingHist.fullySaved) {
+            updates[_deviceKey(peer, origKey)] = now;
+          }
+        }
+      }
+
+      if (updates.isNotEmpty) {
+        _pendingPhotoEvidence
+          ..clear()
+          ..addAll(updates);
+        var flushed = false;
+        try {
+          flushed = await store.flushChanges();
+        } catch (_) {
+          flushed = false;
+        }
+        final afterFlushSession = await lan.partnerProofSession(peer);
+        final stillPending = _pendingPhotoEvidence.isNotEmpty;
+        _pendingPhotoEvidence.clear();
+        if (!isLatest()) return null;
+        if (!flushed ||
+            !stillPending ||
+            afterFlushSession != session ||
+            !currentConnected(peer)) {
+          recordInconclusive(now);
+          return null;
+        }
+        _savedPhotoEvidence.addAll(updates);
+      }
+
+      final frozenResults = Map<String, PhotoDelivery>.unmodifiable(
+        roundResults,
+      );
+      _lastDeliveryCheckByPeer[peer] = PartnerDeviceDeliveryCheck(
+        peerId: peer,
+        checkedAtMs: now,
+        inconclusive: false,
+        checkedCount: frozenResults.length,
+        confirmedCount: frozenResults.values.where((d) => d.fullySaved).length,
+        results: frozenResults,
+        checkOrder: coord.nextCheckOrder(),
+      );
+      return frozenResults;
+    });
   }
 }
