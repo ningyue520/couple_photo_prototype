@@ -448,6 +448,7 @@ void main() {
       );
 
       // 4) 按快门拍摄并弹出拍后仪式面板 -> 绑定故地重拍配对保存
+      expect(find.bySemanticsLabel('拍摄照片'), findsOneWidget);
       await tester.tap(find.byKey(const Key('camera_shutter_btn')));
       await _pumpFrames(tester, 400);
       expect(find.byKey(const Key('time_frame_result_sheet')), findsOneWidget);

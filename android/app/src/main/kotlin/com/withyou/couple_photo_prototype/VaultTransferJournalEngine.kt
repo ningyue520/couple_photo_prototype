@@ -1212,11 +1212,6 @@ internal object VaultTransferJournalEngine {
     }
 
     private fun defaultJvmRename(src: File, dst: File) {
-        if (dst.exists() && !dst.delete()) {
-            // 部分平台上先删后移，若 renameTo 仍失败则抛错
-        }
-        if (!src.renameTo(dst)) {
-            throw IOException("Failed to atomically move ${src.name} to ${dst.name}")
-        }
+        VaultCryptoEngine.defaultJvmRename(src, dst)
     }
 }

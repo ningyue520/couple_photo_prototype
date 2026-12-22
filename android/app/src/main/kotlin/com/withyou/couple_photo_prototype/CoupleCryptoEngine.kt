@@ -243,6 +243,23 @@ object X25519Pure {
  * 端到端零知识加密引擎：HKDF-SHA256、AES-256-GCM 零知识信封、媒体分块流式加解密与 4 枚默契安全纹章指纹。
  */
 object CoupleCryptoEngine {
+    private fun publishMedia(tmpFile: File, destFile: File) {
+        if (tmpFile.renameTo(destFile)) return
+        // Windows hosts cannot rename over existing files. Android must never
+        // move a healthy target out of the way after a failed rename.
+        if (File.separatorChar == '\\' && tmpFile.isFile && destFile.isFile) {
+            val backup = File(destFile.parentFile, "${destFile.name}.prev.tmp.${System.nanoTime()}")
+            if (destFile.renameTo(backup)) {
+                if (tmpFile.renameTo(destFile)) {
+                    runCatching { backup.delete() }
+                    return
+                }
+                backup.renameTo(destFile)
+            }
+        }
+        throw IOException("Atomic media publication failed")
+    }
+
     const val PROTOCOL_VERSION = 1
     const val ENVELOPE_VERSION_1: Byte = 1.toByte()
     const val KEY_SIZE_BYTES = 32
@@ -737,13 +754,7 @@ object CoupleCryptoEngine {
                 }
             }
             zeroize(readBuffer)
-            if (destFile.exists() && !tmpFile.renameTo(destFile)) {
-                if (!destFile.delete() || !tmpFile.renameTo(destFile)) {
-                    throw IOException("Atomic rename failed for ${destFile.path}")
-                }
-            } else if (!destFile.exists() && !tmpFile.renameTo(destFile)) {
-                throw IOException("Atomic rename failed for ${destFile.path}")
-            }
+            publishMedia(tmpFile, destFile)
             return StreamedFileStats(
                 plaintextBytes = totalPlainRead,
                 encryptedBytes = destFile.length(),
@@ -925,25 +936,7 @@ object CoupleCryptoEngine {
                     zeroize(sampleCopy)
                 }
             }
-            // 安全原子发布：优先同目录 rename(2)；在 Windows/不支持覆盖 rename 的文件系统上先备份旧健康文件再切换，失败自动回滚。
-            if (!tmpFile.renameTo(destFile)) {
-                if (destFile.exists()) {
-                    val prevBackup = File(
-                        parent ?: File("."),
-                        "${destFile.name}.prev.tmp.${System.nanoTime()}",
-                    )
-                    if (!destFile.renameTo(prevBackup)) {
-                        throw IOException("Failed to stage existing destination before replace: ${destFile.path}")
-                    }
-                    if (!tmpFile.renameTo(destFile)) {
-                        runCatching { prevBackup.renameTo(destFile) }
-                        throw IOException("Atomic rename failed for ${destFile.path}")
-                    }
-                    runCatching { prevBackup.delete() }
-                } else {
-                    throw IOException("Atomic rename failed for ${destFile.path}")
-                }
-            }
+            publishMedia(tmpFile, destFile)
             return StreamedFileStats(
                 plaintextBytes = totalPlainWritten,
                 encryptedBytes = encLen,

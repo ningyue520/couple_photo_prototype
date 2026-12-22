@@ -427,7 +427,7 @@ class VaultSecurityController(
                 .putBoolean(PREF_MIGRATION_PENDING, true)
                 .putString(PREF_LOCKOUT_MONO_DEADLINE_MS, null)
                 .putString(PREF_LOCKOUT_BOOT_COUNT, null)
-            VaultAndroidCompat.commitPrefs(editor)
+            check(editor.commit()) { "Vault migration marker persistence failed" }
         }
     }
 
@@ -561,10 +561,9 @@ class VaultSecurityController(
 
     /**
      * 备份恢复覆盖本机暗室分舱后由 `MainActivity` / `BackupArchiveController` 通知：
-     * 同步 `commit()` 落盘一次性异机迁移标记并立即清空旧内存密钥锁定（P1-2）。
+     * 清空旧内存密钥并锁定，迁移标记由事务同步保存并检查。
      */
     fun onVaultReplacedByBackupRestore() {
-        markCrossDeviceMigrationPending(appContext)
         clearInMemoryKeyAndLock()
         cachedStatusSnapshot = null
         onAppBackgrounded()

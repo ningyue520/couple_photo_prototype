@@ -2153,45 +2153,50 @@ class _TimeFrameCameraPageState extends State<TimeFrameCameraPage>
     AdaptivePhotoTheme theme, {
     double diameter = 70.0,
   }) {
-    return SpringPressable(
-      key: const Key('camera_shutter_btn'),
-      onTap: _capturing ? null : _onShutterPressed,
-      borderRadius: 999,
-      rippleColor: theme.accent,
-      child: Container(
-        width: diameter,
-        height: diameter,
-        padding: const EdgeInsets.all(4),
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          border: Border.all(color: const Color(0xF0FAF8F5), width: 2.5),
-        ),
+    return Semantics(
+      button: true,
+      enabled: !_capturing,
+      label: _countdownRemaining > 0 ? '取消倒计时' : '拍摄照片',
+      child: SpringPressable(
+        key: const Key('camera_shutter_btn'),
+        onTap: _capturing ? null : _onShutterPressed,
+        borderRadius: 999,
+        rippleColor: theme.accent,
         child: Container(
+          width: diameter,
+          height: diameter,
+          padding: const EdgeInsets.all(4),
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            color: _capturing
-                ? theme.accent.withValues(alpha: 0.7)
-                : (_countdownRemaining > 0
-                      ? theme.dangerColor
-                      : const Color(0xFFFAF8F5)),
+            border: Border.all(color: const Color(0xF0FAF8F5), width: 2.5),
           ),
-          alignment: Alignment.center,
-          child: _capturing
-              ? SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: theme.onAccent,
-                  ),
-                )
-              : (_countdownRemaining > 0
-                    ? Icon(
-                        Icons.stop_rounded,
-                        color: theme.onDanger,
-                        size: 26,
-                      )
-                    : null),
+          child: Container(
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: _capturing
+                  ? theme.accent.withValues(alpha: 0.7)
+                  : (_countdownRemaining > 0
+                        ? theme.dangerColor
+                        : const Color(0xFFFAF8F5)),
+            ),
+            alignment: Alignment.center,
+            child: _capturing
+                ? SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: theme.onAccent,
+                    ),
+                  )
+                : (_countdownRemaining > 0
+                      ? Icon(
+                          Icons.stop_rounded,
+                          color: theme.onDanger,
+                          size: 26,
+                        )
+                      : null),
+          ),
         ),
       ),
     );

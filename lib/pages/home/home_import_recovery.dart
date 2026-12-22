@@ -360,11 +360,16 @@ extension _HomeImportRecovery on _HomeShellPageState {
       }
     }
 
+    var guestLockChanged = false;
+    void onGuestLockChanged() => guestLockChanged = true;
+    bool active() => mounted && !guestLockChanged &&
+        !GuestShowcaseLockController.instance.locked;
+    GuestShowcaseLockController.instance.addListener(onGuestLockChanged);
     coordinator.stateListenable.addListener(onCoordinatorChanged);
     try {
       final service = MediaImportService.instance;
       final scan = await service.listPendingImportsDetailed();
-      if (!mounted) return;
+      if (!mounted || !active()) return;
 
       if (concurrentImportObserved || coordinator.hasActiveOrQueuedWork) {
         GlassToast.show(
@@ -416,7 +421,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
         }
         // Verified clean on native journals: recheck staging files with explicit error handling.
         final remainingStaging = await service.getPendingImportFilesDetailed();
-        if (!mounted) return;
+        if (!mounted || !active()) return;
         if (remainingStaging.readFailed ||
             concurrentImportObserved ||
             coordinator.hasActiveOrQueuedWork) {
@@ -460,9 +465,10 @@ extension _HomeImportRecovery on _HomeShellPageState {
       final targets = <String>{};
       if (scan.batches.any((b) => b.batchId != null)) {
         await history.load();
-        if (!mounted) return;
+        if (!mounted || !active()) return;
       }
       for (final batch in scan.batches) {
+        if (!mounted || !active()) return;
         if (batch.batchId != null) {
           final report = history.reports
               .where(
@@ -526,7 +532,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
 
       if (unclaimedRecords.isEmpty) {
         final cleanlyPersisted = await _ensureLibraryCleanlyPersisted(store);
-        if (!mounted) return;
+        if (!mounted || !active()) return;
         if (!cleanlyPersisted ||
             concurrentImportObserved ||
             coordinator.hasActiveOrQueuedWork) {
@@ -544,6 +550,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
         var triageFailed = false;
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         for (final batch in verifiedBatches) {
+          if (!mounted || !active()) return;
           final batchOpId = batch.operationId!.trim();
           final compatible = batch.photos.every(
             (photo) =>
@@ -582,7 +589,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
             store,
             batch,
             () =>
-                mounted &&
+                active() &&
                 !concurrentImportObserved &&
                 !coordinator.hasActiveOrQueuedWork,
           );
@@ -590,7 +597,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
             allAcked = false;
           }
         }
-        if (!mounted) return;
+        if (!mounted || !active()) return;
 
         if (!allAcked ||
             ownershipConflict ||
@@ -612,7 +619,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
         }
 
         final remainingStaging = await service.getPendingImportFilesDetailed();
-        if (!mounted) return;
+        if (!mounted || !active()) return;
         if (remainingStaging.readFailed ||
             concurrentImportObserved ||
             coordinator.hasActiveOrQueuedWork) {
@@ -661,7 +668,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
         );
       }
       if (targetAlbumId == null ||
-          !mounted ||
+          !mounted || !active() ||
           GuestShowcaseLockController.instance.locked) {
         return;
       }
@@ -691,7 +698,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
       }
 
       await store.addPhotosToAlbum(targetAlbumId, unclaimedRecords);
-      if (!mounted) return;
+      if (!mounted || !active()) return;
 
       var persisted = false;
       try {
@@ -717,7 +724,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
         persisted = false;
       }
       if (!persisted) {
-        if (mounted) {
+        if (mounted && active()) {
           GlassToast.show(
             context,
             '照片尚未保存，可从「继续上次导入」重试。',
@@ -733,6 +740,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
       var triageFailed = false;
       final nowMs = DateTime.now().millisecondsSinceEpoch;
       for (final batch in verifiedBatches) {
+        if (!mounted || !active()) return;
         final batchOpId = batch.operationId!.trim();
         final compatible = batch.photos.every(
           (photo) => _hasCompatibleCommittedOwnership(store, photo, batchOpId),
@@ -766,7 +774,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
           store,
           batch,
           () =>
-              mounted &&
+              active() &&
               !concurrentImportObserved &&
               !coordinator.hasActiveOrQueuedWork,
         );
@@ -774,7 +782,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
           allAcked = false;
         }
       }
-      if (!mounted) return;
+      if (!mounted || !active()) return;
 
       if (!allAcked || triageFailed || hasRetainedPending) {
         V3HapticsBridge.trigger('heart_bloom');
@@ -792,7 +800,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
       }
 
       final remainingStaging = await service.getPendingImportFilesDetailed();
-      if (!mounted) return;
+      if (!mounted || !active()) return;
       if (remainingStaging.readFailed ||
           concurrentImportObserved ||
           coordinator.hasActiveOrQueuedWork) {
@@ -820,6 +828,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
         icon: Icons.check_circle_outline_rounded,
       );
     } finally {
+      GuestShowcaseLockController.instance.removeListener(onGuestLockChanged);
       coordinator.stateListenable.removeListener(onCoordinatorChanged);
       _pendingImportActionBusy[this] = false;
       coordinator.endPendingImportAction();
@@ -863,11 +872,16 @@ extension _HomeImportRecovery on _HomeShellPageState {
       }
     }
 
+    var guestLockChanged = false;
+    void onGuestLockChanged() => guestLockChanged = true;
+    bool active() => mounted && !guestLockChanged &&
+        !GuestShowcaseLockController.instance.locked;
+    GuestShowcaseLockController.instance.addListener(onGuestLockChanged);
     coordinator.stateListenable.addListener(onCoordinatorChanged);
     try {
       final service = MediaImportService.instance;
       final scan = await service.listPendingImportsDetailed();
-      if (!mounted) return;
+      if (!mounted || !active()) return;
 
       if (!scan.isVerifiedClean) {
         GlassToast.show(
@@ -896,7 +910,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
       final cleared = await service.clearPendingImportFiles().catchError(
         (Object _) => false,
       );
-      if (!mounted) return;
+      if (!mounted || !active()) return;
       if (!cleared) {
         GlassToast.show(
           context,
@@ -908,7 +922,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
       }
 
       final remainingStaging = await service.getPendingImportFilesDetailed();
-      if (!mounted) return;
+      if (!mounted || !active()) return;
       if (remainingStaging.readFailed ||
           concurrentImportObserved ||
           coordinator.hasActiveOrQueuedWork) {
@@ -928,6 +942,7 @@ extension _HomeImportRecovery on _HomeShellPageState {
         );
       }
     } finally {
+      GuestShowcaseLockController.instance.removeListener(onGuestLockChanged);
       coordinator.stateListenable.removeListener(onCoordinatorChanged);
       _pendingImportActionBusy[this] = false;
       coordinator.endPendingImportAction();

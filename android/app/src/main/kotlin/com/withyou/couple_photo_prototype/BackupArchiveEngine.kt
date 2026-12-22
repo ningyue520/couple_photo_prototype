@@ -5078,14 +5078,12 @@ internal object BackupArchiveEngine {
         val parent = target.parentFile
         parent?.mkdirs()
         if (!source.isDirectory) {
-            if (!target.isDirectory && atomicRenameFile(source, target)) return
+            if (target.isDirectory) throw IOException("Cannot replace a directory with a file")
+            if (atomicRenameFile(source, target)) return
             val partFile = File(parent ?: File("."), ".${target.name}.${UUID.randomUUID().toString().take(8)}.move.part")
             var replaced = false
             try {
                 copyFileSynced(source, partFile, preferHardLink = false)
-                if (target.isDirectory) {
-                    target.deleteRecursively()
-                }
                 if (!atomicRenameFile(partFile, target)) {
                     throw IOException("Failed to atomically move file ${source.name}")
                 }

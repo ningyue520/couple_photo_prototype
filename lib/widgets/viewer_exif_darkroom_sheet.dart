@@ -315,7 +315,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
       accessChanges: Listenable.merge([
         GuestShowcaseLockController.instance,
         if (bridge != null) bridge.libraryStore,
-        if (store != null) store,
+        ?store,
       ]),
     );
     if (!mounted ||
@@ -395,7 +395,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
       listenable: Listenable.merge([
         GuestShowcaseLockController.instance,
         if (bridge != null) bridge.libraryStore,
-        if (store != null) store,
+        ?store,
       ]),
       builder: (context, _) {
         if (!mounted ||

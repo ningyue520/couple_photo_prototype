@@ -195,10 +195,7 @@ internal object AudioImportEngine {
                 throw AudioImportException(ErrorClassifier.CODE_AUDIO_TOO_LONG, "Audio longer than 15 minutes")
             }
 
-            if (finalFile.exists()) {
-                finalFile.delete()
-            }
-            if (!tempFile.renameTo(finalFile)) {
+            if (finalFile.exists() || !tempFile.renameTo(finalFile)) {
                 throw AudioImportException(ErrorClassifier.CODE_IO_ERROR, "Could not commit imported audio file")
             }
             committed = true

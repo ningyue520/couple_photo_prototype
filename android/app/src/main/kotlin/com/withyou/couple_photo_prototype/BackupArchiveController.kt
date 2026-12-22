@@ -560,7 +560,7 @@ internal object BackupPassphraseThrottleStore {
         createIfMissing: Boolean,
     ): String? {
         val seed = if (createIfMissing) {
-            getOrCreateFallbackSeedBytes(filesDir)
+            getOrCreateFallbackSeedBytes(filesDir) ?: return null
         } else {
             readExistingFallbackSeedBytesOrNull(filesDir) ?: return null
         }
@@ -648,7 +648,7 @@ internal object BackupPassphraseThrottleStore {
         }
     }
 
-    private fun getOrCreateFallbackSeedBytes(filesDir: File): ByteArray {
+    private fun getOrCreateFallbackSeedBytes(filesDir: File): ByteArray? {
         val seedFile = File(filesDir, SEED_FILE_NAME)
         if (seedFile.isFile && seedFile.length() == 32L) {
             try {
@@ -658,12 +658,8 @@ internal object BackupPassphraseThrottleStore {
             }
         }
         val fresh = ByteArray(32).also { secureRandom.nextBytes(it) }
-        try {
-            if (!filesDir.exists()) filesDir.mkdirs()
-            atomicReplaceBytes(seedFile, fresh)
-        } catch (_: Throwable) {
-        }
-        return fresh
+        // Do not sign durable state with a value that failed to reach disk.
+        return if (atomicReplaceBytes(seedFile, fresh)) fresh else null
     }
 
     private fun bytesToLowerHex(bytes: ByteArray): String {
@@ -1177,11 +1173,14 @@ internal class BackupArchiveController(
                                 replaceLocalVault = true,
                                 sessionId = sessionId,
                                 onVaultReplaced = {
-                                    invokeContextHookReflectively(
-                                        "com.withyou.couple_photo_prototype.VaultSecurityController",
-                                        "markCrossDeviceMigrationPending",
-                                    )
-                                    onVaultReplaced()
+                                    try {
+                                        invokeContextHookReflectively(
+                                            "com.withyou.couple_photo_prototype.VaultSecurityController",
+                                            "markCrossDeviceMigrationPending",
+                                        )
+                                    } finally {
+                                        onVaultReplaced()
+                                    }
                                 },
                                 onInvalidateStateWal = {
                                     try {
@@ -1670,11 +1669,14 @@ internal class BackupArchiveController(
                         sessionId = sessionId,
                         onVaultReplaced = {
                             // P0-N14: 在 exclusiveStorageGuard 排他写锁内先同步落盘异机迁移标志，杜绝异步逃逸竞态
-                            invokeContextHookReflectively(
-                                className = "com.withyou.couple_photo_prototype.VaultSecurityController",
-                                methodName = "markCrossDeviceMigrationPending",
-                            )
-                            onVaultReplaced()
+                            try {
+                                invokeContextHookReflectively(
+                                    className = "com.withyou.couple_photo_prototype.VaultSecurityController",
+                                    methodName = "markCrossDeviceMigrationPending",
+                                )
+                            } finally {
+                                onVaultReplaced()
+                            }
                         },
                         onInvalidateStateWal = {
                             // P0-N14 / V112-P0-03: 在 exclusiveStorageGuard 排他写锁内、删 txFile 之前同步清空 LibraryStateDb WAL 并触发宿主清理
@@ -2199,26 +2201,22 @@ internal class BackupArchiveController(
     }
 
     private fun invokeContextHookReflectively(className: String, methodName: String) {
-        try {
-            val ctxObj: Any = try {
-                activity.javaClass.getMethod("getApplicationContext").invoke(activity) ?: activity
-            } catch (_: Throwable) {
-                activity
-            }
-            val contextCls = Class.forName("android.content.Context")
-            if (!contextCls.isInstance(ctxObj)) return
-            val targetCls = Class.forName(className)
-            val direct = runCatching { targetCls.getMethod(methodName, contextCls) }.getOrNull()
-            if (direct != null && java.lang.reflect.Modifier.isStatic(direct.modifiers)) {
-                direct.invoke(null, ctxObj)
-                return
-            }
-            val companionField = runCatching { targetCls.getField("Companion") }.getOrNull()
-            val companionObj = companionField?.get(null) ?: return
-            val companionMethod = runCatching { companionObj.javaClass.getMethod(methodName, contextCls) }.getOrNull()
-            companionMethod?.invoke(companionObj, ctxObj)
+        val ctxObj: Any = try {
+            activity.javaClass.getMethod("getApplicationContext").invoke(activity) ?: activity
         } catch (_: Throwable) {
+            activity
         }
+        val contextCls = Class.forName("android.content.Context")
+        check(contextCls.isInstance(ctxObj)) { "Restore hook context unavailable" }
+        val targetCls = Class.forName(className)
+        val direct = runCatching { targetCls.getMethod(methodName, contextCls) }.getOrNull()
+        if (direct != null && java.lang.reflect.Modifier.isStatic(direct.modifiers)) {
+            direct.invoke(null, ctxObj)
+            return
+        }
+        val companionObj = targetCls.getField("Companion").get(null)
+            ?: throw IllegalStateException("Restore hook unavailable")
+        companionObj.javaClass.getMethod(methodName, contextCls).invoke(companionObj, ctxObj)
     }
 
     private fun postResult(result: MethodChannel.Result, payload: Any) {

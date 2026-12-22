@@ -984,6 +984,13 @@ object V70VaultAndTxTest {
     @JvmStatic
     fun main(args: Array<String>) {
         val rootDir = File(args[0]).apply { mkdirs() }
+        run {
+            val healthy = File(rootDir, "published.fixture").apply { writeText("original") }
+            val missing = File(rootDir, "missing.fixture")
+            val failed = runCatching { VaultCryptoEngine.defaultJvmRename(missing, healthy) }
+            assertTrue("Failed vault publication preserves prior data",
+                failed.isFailure && healthy.isFile && healthy.readText() == "original")
+        }
         val dek = VaultCryptoEngine.randomBytes(VaultCryptoEngine.DEK_SIZE_BYTES)
         val wrongDek = VaultCryptoEngine.randomBytes(VaultCryptoEngine.DEK_SIZE_BYTES)
 

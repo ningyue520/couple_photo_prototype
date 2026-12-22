@@ -1672,13 +1672,21 @@ internal object VaultCryptoEngine {
         return total
     }
 
-    private fun defaultJvmRename(src: File, dst: File) {
-        if (dst.exists() && !dst.delete()) {
-            // 某些平台上先删后重命名，若 renameTo 仍失败则抛错
+    internal fun defaultJvmRename(src: File, dst: File) {
+        if (src.renameTo(dst)) return
+        // Windows JVM tests cannot rename over an existing file. Android must
+        // leave the previous file in place after a failed same-directory rename.
+        if (File.separatorChar == '\\' && src.isFile && dst.isFile) {
+            val previous = File(dst.parentFile, ".${dst.name}.${java.util.UUID.randomUUID()}.prev")
+            if (dst.renameTo(previous)) {
+                if (src.renameTo(dst)) {
+                    previous.delete()
+                    return
+                }
+                previous.renameTo(dst)
+            }
         }
-        if (!src.renameTo(dst)) {
-            throw IOException("Failed to atomically move ${src.name} to ${dst.name}")
-        }
+        throw IOException("Failed to publish vault data")
     }
 }
 

@@ -64,6 +64,11 @@ class DiagnosticLogService {
     'rituals_state',
     'widget_snapshot',
     'restore_tx',
+    'user_voice',
+    'vault_voice_tmp',
+    'import_report_history',
+    'import_triage_state',
+    'media_imports',
   ];
 
   final MethodChannel _mediaChannel;

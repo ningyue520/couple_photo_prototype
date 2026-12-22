@@ -118,8 +118,11 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     });
   }
 
-  ImportTriageBatch? _latestPendingBatch(List<ImportTriageBatch> batches) {
-    final report = _selectedHistoryReport;
+  ImportTriageBatch? _latestPendingBatch(
+    List<ImportTriageBatch> batches, {
+    List<ImportReport>? visibleReports,
+  }) {
+    final report = _selectHistoryReport(visibleReports ?? _visibleHistoryReports);
     if (report != null) {
       final ids = report.importedPhotoIds;
       return ImportTriageBatch(
@@ -234,17 +237,21 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
   }
 
   /// 实时授权与公开图库可见性校验（排除回收站、暗室、隐藏、失效路径与冻结库）。
-  bool _canViewPhotoId(String photoId) {
+  bool _canViewPhotoId(
+    String photoId, {
+    Map<String, LibraryPhotoEntry>? entriesById,
+    Set<String>? trashedIds,
+  }) {
     if (GuestShowcaseLockController.instance.locked) return false;
     final library = widget.libraryStore;
     if (!library.isLoaded || library.loadFailed || library.isStorageFrozen) {
       return false;
     }
-    final trashedIds = library.trashItems
+    final trash = trashedIds ?? library.trashItems
         .expand((item) => item.allPhotos)
         .map((p) => p.id)
         .toSet();
-    if (trashedIds.contains(photoId)) return false;
+    if (trash.contains(photoId)) return false;
 
     final space = widget.coupleSpaceStore;
     if (space != null &&
@@ -252,7 +259,9 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       return false;
     }
 
-    final entry = _findPublicEntryById(photoId);
+    final entry = entriesById == null
+        ? _findPublicEntryById(photoId)
+        : entriesById[photoId];
     if (entry == null) return false;
     final photo = entry.photo;
     if (!library.isSearchablePhoto(photo) ||
@@ -283,6 +292,14 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     return null;
   }
 
+  Map<String, LibraryPhotoEntry> _publicEntryIndex() {
+    final entries = <String, LibraryPhotoEntry>{};
+    for (final entry in widget.libraryStore.orderedPhotoEntries) {
+      entries.putIfAbsent(entry.photo.id, () => entry);
+    }
+    return entries;
+  }
+
   Future<void> _reloadBatches() async {
     if (GuestShowcaseLockController.instance.locked) return;
     final epoch = ++_loadEpoch;
@@ -293,7 +310,16 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       });
     }
     try {
-      final list = await widget.triageStore.visibleBatches(_canViewPhotoId);
+      Map<String, LibraryPhotoEntry>? entries;
+      Set<String>? trash;
+      final list = await widget.triageStore.visibleBatches((id) {
+        entries ??= _publicEntryIndex();
+        trash ??= widget.libraryStore.trashItems
+            .expand((item) => item.allPhotos)
+            .map((photo) => photo.id)
+            .toSet();
+        return _canViewPhotoId(id, entriesById: entries, trashedIds: trash);
+      });
       if (!mounted ||
           epoch != _loadEpoch ||
           GuestShowcaseLockController.instance.locked) {
@@ -802,7 +828,12 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     ];
   }
 
-  List<ImportReport> get _visibleHistoryReports {
+  List<ImportReport> get _visibleHistoryReports =>
+      _visibleHistoryReportsFor(_publicEntryIndex());
+
+  List<ImportReport> _visibleHistoryReportsFor(
+    Map<String, LibraryPhotoEntry> entriesById,
+  ) {
     final library = widget.libraryStore;
     final space = widget.coupleSpaceStore;
     if (!library.isLoaded ||
@@ -816,6 +847,10 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
                 space.isAuthorizationUnverified))) {
       return const <ImportReport>[];
     }
+    final trashedIds = library.trashItems
+        .expand((item) => item.allPhotos)
+        .map((photo) => photo.id)
+        .toSet();
     return _history.reports
         .where((report) {
           final albumId = report.targetAlbumId;
@@ -827,16 +862,23 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
               true) {
             return false;
           }
-          if (report.photoIds.length != report.imported + report.skipped) {
+          final photoIds = report.photoIds.toList(growable: false);
+          if (photoIds.length != report.imported + report.skipped) {
             return false;
           }
-          return report.photoIds.every(_canViewPhotoId);
+          return photoIds.every((id) => _canViewPhotoId(
+            id,
+            entriesById: entriesById,
+            trashedIds: trashedIds,
+          ));
         })
         .toList(growable: false);
   }
 
-  ImportReport? get _selectedHistoryReport {
-    final reports = _visibleHistoryReports;
+  ImportReport? get _selectedHistoryReport =>
+      _selectHistoryReport(_visibleHistoryReports);
+
+  ImportReport? _selectHistoryReport(List<ImportReport> reports) {
     if (reports.isEmpty || _selectedReportId == '') return null;
     for (final report in reports) {
       if (report.batchId == _selectedReportId) return report;
@@ -899,10 +941,9 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     }
   }
 
-  V124ImportReportViewData? _buildImportReportView() {
+  V124ImportReportViewData? _buildImportReportView(ImportReport? history) {
     final state = widget.coordinator.state;
     final summary = state.lastSummary;
-    final history = _selectedHistoryReport;
     if (history != null) {
       final retryableCount = widget.coordinator
           .retryableCountForBatch(history.batchId)
@@ -958,7 +999,8 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       return null;
     }
     final unknownCount =
-        (summary.totalRequested - summary.succeededCount - summary.failedCount)
+        (summary.totalRequested - summary.succeededCount - summary.failedCount -
+                summary.skippedCount)
             .clamp(0, summary.totalRequested);
     final bool canRetry =
         !state.isActive &&
@@ -969,7 +1011,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
       taskId: summary.taskId,
       selectedCount: summary.totalRequested,
       importedCount: summary.succeededCount,
-      skippedCount: 0,
+      skippedCount: summary.skippedCount,
       failedCount: summary.failedCount,
       retryableCount: summary.retryableCount,
       unknownOutcomeCount: summary.cancelled ? 0 : unknownCount,
@@ -991,16 +1033,19 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
     }
     final theme = widget.theme;
     final reduceMotion = AppMotion.reduceMotionOf(context);
-    final report = _selectedReportId == '' ? null : _buildImportReportView();
+    final entriesById = _publicEntryIndex();
+    final visibleReports = _visibleHistoryReportsFor(entriesById);
+    final selectedReport = _selectHistoryReport(visibleReports);
+    final report = _selectedReportId == '' ? null : _buildImportReportView(selectedReport);
     final known = _knownImports;
-    final activeBatch = _latestPendingBatch(_batches);
+    final activeBatch = _latestPendingBatch(_batches, visibleReports: visibleReports);
 
     // 构造当前待整理批次的按日期分组与可见选中集合
     final entriesByDate = <String, List<LibraryPhotoEntry>>{};
     final visiblePhotoIds = <String>{};
     if (activeBatch != null) {
       for (final id in activeBatch.pendingPhotoIds) {
-        final entry = _findPublicEntryById(id);
+        final entry = entriesById[id];
         if (entry == null) continue;
         if (_onlyLiveFilter && !entry.photo.isLivePhoto) continue;
         visiblePhotoIds.add(id);
@@ -1124,7 +1169,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           if (_history.loadFailed) const Text('导入报告读取失败，已有记录已保留。'),
-          if (_visibleHistoryReports.any((report) => report.settled))
+          if (visibleReports.any((report) => report.settled))
             Align(
               alignment: Alignment.centerRight,
               child: TextButton(
@@ -1133,7 +1178,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
                 child: const Text('清除已结束的报告'),
               ),
             ),
-          if (_visibleHistoryReports.isNotEmpty) ...<Widget>[
+          if (visibleReports.isNotEmpty) ...<Widget>[
             const Text('选择导入批次'),
             const SizedBox(height: 6),
             Wrap(
@@ -1150,13 +1195,13 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
                     reduceMotion: reduceMotion,
                     onTap: () => _selectReport(''),
                   ),
-                for (final item in _visibleHistoryReports)
+                for (final item in visibleReports)
                   _buildFilterChip(
                     chipKey: ValueKey<String>(
                       'v125_import_report_${item.batchId}',
                     ),
                     label: _formatReportTime(item.createdAtMs),
-                    selected: item.batchId == _selectedHistoryReport?.batchId,
+                    selected: item.batchId == selectedReport?.batchId,
                     reduceMotion: reduceMotion,
                     onTap: () => _selectReport(item.batchId),
                   ),
@@ -1164,7 +1209,7 @@ class _V124ImportTriageSheetBodyState extends State<V124ImportTriageSheetBody> {
             ),
             const SizedBox(height: 12),
           ],
-          if (_visibleHistoryReports.isEmpty &&
+          if (visibleReports.isEmpty &&
               widget.coordinator.state.lastSummary == null &&
               _batches.isNotEmpty)
             const Text('仅有待整理记录'),

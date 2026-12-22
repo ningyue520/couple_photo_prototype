@@ -59,6 +59,9 @@ object ErrorClassifier {
         "rituals_state",
         "widget_snapshot",
         "restore_tx",
+        "import_report_history",
+        "import_triage_state",
+        "media_imports",
     )
 
     private val KNOWN_STRUCTURED_CODES = setOf(

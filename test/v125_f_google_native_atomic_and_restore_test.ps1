@@ -403,6 +403,15 @@ fun main() {
             }
         }
 
+        run {
+            val src = File(root, "incoming.file").apply { writeText("file") }
+            val target = File(root, "existing.directory").apply { mkdirs() }
+            val original = File(target, "original.photo").apply { writeText("keep") }
+            val result = runCatching { invokeMoveReplace(src, target) }
+            assertTrue("File must not replace a nonempty media directory",
+                result.isFailure && src.isFile && original.isFile && original.readText() == "keep")
+        }
+
         // F02-A-4: Write interruption / ENOSPC during moveReplace file fallback preserves original target
         run {
             val d = File(root, "f02a_4").apply { mkdirs() }

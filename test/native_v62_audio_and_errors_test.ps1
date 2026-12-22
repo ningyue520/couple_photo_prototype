@@ -510,6 +510,19 @@ object V62AudioAndErrorsTest {
                 audioProbe = { AudioImportEngine.AudioProbeResult(true, 215_400L) },
             )
             val savedFile = File(imported.path)
+            val collision = runCatching {
+                AudioImportEngine.importAudioStream(
+                    audioDir = audioDir,
+                    source = ByteArrayInputStream(payload + byteArrayOf(42)),
+                    displayName = "second.m4a",
+                    mimeType = "audio/x-m4a",
+                    availableSpaceBytes = 256L * 1024L * 1024L,
+                    id = "track-001",
+                    audioProbe = { AudioImportEngine.AudioProbeResult(true, 215_400L) },
+                )
+            }
+            assertTrue("Conflicting import must preserve original audio",
+                collision.isFailure && savedFile.readBytes().contentEquals(payload))
             assertTrue(
                 "Valid audio committed atomically with safe extension & <= 40-char title",
                 savedFile.isFile &&
