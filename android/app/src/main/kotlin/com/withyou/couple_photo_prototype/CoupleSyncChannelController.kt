@@ -630,13 +630,13 @@ class CoupleSyncChannelController(
         if (lanInitialized.get()) {
             runCatching { lanController.stop() }
         }
-        runCatching {
+        val databaseCleared = runCatching {
             if (dbInitialized.get()) {
                 relationalDb.clearAll()
             } else {
                 deleteRelationalDbFiles()
             }
-        }
+        }.getOrDefault(false)
         runCatching { ThumbPyramidCache.clearAllInDir(appContext.cacheDir) }
         runCatching { clearCoupleSpaceSnapshotFiles() }
         runCatching { clearSyncBlobsDir() }
@@ -669,6 +669,7 @@ class CoupleSyncChannelController(
             }
             runCatching { clearDeviceRevocationMarkersInternal(spaceId = "*", deviceId = "") }
         }
+        check(databaseCleared) { "Relational cleanup incomplete" }
     }
 
 

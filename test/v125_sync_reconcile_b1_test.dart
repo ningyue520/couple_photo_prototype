@@ -18,6 +18,7 @@ class _PairedLanHarness {
     required this.lanB,
     required this.sentSyncHellosFromA,
     required this.sentEnvelopesFromB,
+    required this.sealedOps,
     required this.savedSnapshotA,
     required this.nowMs,
   });
@@ -28,6 +29,7 @@ class _PairedLanHarness {
   final LanRealtimeTransport lanB;
   final List<Map<String, dynamic>> sentSyncHellosFromA;
   final List<SyncEnvelopeV1> sentEnvelopesFromB;
+  final List<String> sealedOps;
   Map<String, dynamic>? savedSnapshotA;
   int nowMs;
 }
@@ -50,6 +52,7 @@ void main() {
   }) async {
     final sentHellosA = <Map<String, dynamic>>[];
     final sentEnvelopesB = <SyncEnvelopeV1>[];
+    final sealedOps = <String>[];
     var now = DateTime(2026, 12, 20, 18, 0).millisecondsSinceEpoch;
     late LanRealtimeTransport lanA;
     late LanRealtimeTransport lanB;
@@ -57,6 +60,9 @@ void main() {
     late CoupleSpaceStore b;
 
     messenger.setMockMethodCallHandler(syncChannel, (call) async {
+      if (call.method == 'encryptEnvelope') {
+        sealedOps.add(call.arguments['opsJson'] as String);
+      }
       if (call.method == 'saveCoupleSpaceSnapshot' && isSaveAllowed()) {
         final rawJson = call.arguments['json'] as String;
         onSnapshotSaved(
@@ -209,6 +215,7 @@ void main() {
       lanB: lanB,
       sentSyncHellosFromA: sentHellosA,
       sentEnvelopesFromB: sentEnvelopesB,
+      sealedOps: sealedOps,
       savedSnapshotA: null,
       nowMs: now,
     );
@@ -560,7 +567,7 @@ void main() {
     );
 
     test(
-      'B1-2: legacy checkpoint without reconcileAckId merges data without clearing gap; digest-equal reconcile hello still sends 1-chunk confirmation',
+      'B1-2: legacy checkpoint keeps gap; equal digest reconciliation restores field clocks',
       () async {
         final entered = Completer<void>();
         final release = Completer<void>();
@@ -651,8 +658,42 @@ void main() {
         expect((await h.a.syncNow()).hasPendingRemoteWork, isTrue);
         expect(h.lanA.hasInboundGap, isTrue);
 
-        // Now send digest-EQUAL sync_hello WITH reconcileId to B -> B must NOT 0-frame shortcut!
+        // Equal visible data can conceal a newer field clock that must replay.
+        h.a.mergeEngine.importSnapshot(h.b.mergeEngine.exportSnapshot());
+        h.b.mergeEngine.applyOp(
+          SyncOp(
+            opId: 'op_same_visible_newer_clock',
+            spaceId: h.b.space.spaceId,
+            authorMemberId: h.b.myMemberId,
+            deviceId: h.b.myDeviceId,
+            hlc: HlcTimestamp(
+              physicalMs: now + 100,
+              logicalCounter: 1,
+              deviceId: h.b.myDeviceId,
+            ),
+            type: SyncOpType.photoUpsert,
+            entityId: 'photo_legacy_target',
+            payload: <String, Object?>{
+              'albumId': 'shared',
+              'sha256': 'd' * 64,
+              'layer': 'shared',
+            },
+          ),
+        );
+        expect(
+          h.a.mergeEngine.computeDeterministicDigest(),
+          h.b.mergeEngine.computeDeterministicDigest(),
+        );
+        final expectedClocks =
+            h.b.mergeEngine.exportSnapshot()['photoFieldClocks'];
+        expect(
+          h.a.mergeEngine.exportSnapshot()['photoFieldClocks'],
+          isNot(expectedClocks),
+        );
+
+        // A matching visible digest must still return the filtered snapshot.
         h.sentEnvelopesFromB.clear();
+        h.sealedOps.clear();
         final digest = h.b.mergeEngine.computeDeterministicDigest();
         h.lanB.handleNativeEvent(<String, Object?>{
           'type': 'lan_frame',
@@ -674,6 +715,21 @@ void main() {
         });
         await pumpEventQueue(times: 30);
         expect(h.sentEnvelopesFromB, hasLength(1));
+        final operations = jsonDecode(h.sealedOps.last) as List;
+        final payload = (operations.single as Map)['payload'] as Map;
+        final checkpoint = Map<String, Object?>.from(
+          payload['filteredCheckpointV1'] as Map,
+        );
+        h.a.mergeEngine.mergeFilteredSnapshot(
+          checkpoint,
+          senderMemberId: h.b.myMemberId,
+          myMemberId: h.a.myMemberId,
+          allowedMemberIds: {h.a.myMemberId, h.b.myMemberId},
+        );
+        expect(
+          h.a.mergeEngine.exportSnapshot()['photoFieldClocks'],
+          expectedClocks,
+        );
       },
     );
 

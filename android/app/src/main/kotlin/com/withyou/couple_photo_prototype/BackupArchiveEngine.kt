@@ -2264,6 +2264,22 @@ internal object BackupArchiveEngine {
     fun hasPendingRestoreTransaction(filesDir: File): Boolean =
         File(filesDir, RESTORE_TX_FILE_NAME).isFile
 
+    /** Called under the shared storage lock. A pending cleanup may still invalidate sync state. */
+    internal fun blocksSyncAccess(filesDir: File): Boolean {
+        val file = File(filesDir, RESTORE_TX_FILE_NAME)
+        if (!file.exists()) return false
+        return try {
+            val tx = JSONObject(file.readText(StandardCharsets.UTF_8))
+            when (tx.optString("phase")) {
+                TX_PHASE_ROLLED_BACK -> false
+                TX_PHASE_COMMITTED -> !jsonOptBoolean(tx, "walInvalidated", false)
+                else -> true
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     internal fun pendingReviewSession(filesDir: File): String? {
         val file = File(filesDir, RESTORE_TX_FILE_NAME)
         if (!file.isFile) return null
@@ -3573,6 +3589,13 @@ internal object BackupArchiveEngine {
         // 2. 独立执行缓存失效（绝不因清理异常而跳过；已完成则不再重复调用破坏性 onInvalidateStateWal）
         if (!walInvalidated) {
             try {
+                // Older writers did not include the delta in the swap. Preserve ambiguous bytes
+                // outside the replay path instead of applying them to a different library.
+                val delta = File(filesDir, "memories_state.delta.ndjson")
+                if (delta.name !in touchedItems && delta.exists()) {
+                    val saved = File(filesDir, ".restore_delta_${java.util.UUID.randomUUID()}")
+                    if (!delta.isFile || !delta.renameTo(saved)) throw IOException("Delta isolation failed")
+                }
                 onInvalidateStateWal()
                 walInvalidated = true
             } catch (_: Throwable) {
@@ -3886,6 +3909,21 @@ internal object BackupArchiveEngine {
         val failedItems = mutableListOf<String>()
 
         if (phase == TX_PHASE_PREPARE) {
+            // PREPARE records planned moves. Each original must still exist on one side.
+            val missing = backedUpItems.filterNot {
+                File(filesDir, it).exists() || (rollbackDir != null && File(rollbackDir, it).exists())
+            } + quarantinedImportItems.filterNot {
+                File(filesDir, it).exists() || (importQuarantineDir != null && File(importQuarantineDir, it).exists())
+            }
+            if (missing.isNotEmpty()) {
+                return TxRecoveryResult(
+                    status = TxRecoveryStatus.ROLLBACK_INCOMPLETE,
+                    errorCode = ErrorClassifier.CODE_ROLLBACK_INCOMPLETE,
+                    missingRollbackItems = missing,
+                    replacedVault = replaceVault,
+                    txFileRemaining = txFile.exists(),
+                )
+            }
             // PREPARE 阶段中断：尚未写入任何新文件，保护完好线上目录/文件不被覆盖；
             // 目录仅在 !liveTarget.exists() 时从 rollbackDir 还原；单文件仅在缺失或 JSON 损坏时才还原。
             if (rollbackDir != null && rollbackDir.isDirectory) {
@@ -4029,12 +4067,8 @@ internal object BackupArchiveEngine {
                 for (itemName in touchedItems) {
                     if (itemName in backedUpSet) continue
                     val liveTarget = File(filesDir, itemName)
-                    if (liveTarget.exists()) {
-                        try {
-                            if (liveTarget.isDirectory) liveTarget.deleteRecursively() else liveTarget.delete()
-                        } catch (_: Exception) {
-                            failedItems.add(itemName)
-                        }
+                    if (liveTarget.exists() && !deleteTreeChecked(liveTarget, itemName, cleanupFailureHook)) {
+                        failedItems.add(itemName)
                     }
                 }
             }
@@ -4604,7 +4638,14 @@ internal object BackupArchiveEngine {
         }
     }
 
-    private fun isAllowedTxManagedItem(name: String): Boolean = name in setOf(
+    // Excluded from exports. Quarantine before commit so a crash cannot replay the previous library.
+    private val localReplayFiles = listOf(
+        "memories_state.delta.ndjson",
+        "couple_space_state.json",
+        "couple_space_state.json.bak",
+    )
+
+    private fun isAllowedTxManagedItem(name: String): Boolean = name in localReplayFiles || name in setOf(
         ENTRY_LIBRARY,
         "$ENTRY_LIBRARY.bak",
         ENTRY_MEMORIES,
@@ -4683,6 +4724,7 @@ internal object BackupArchiveEngine {
             "user_audio",
             "user_voice",
         )
+        managedItems.addAll(localReplayFiles)
         if (replaceVault) {
             managedItems.add(ENTRY_VAULT_HEADER)
             managedItems.add(ENTRY_VAULT_STATE_PRIMARY)

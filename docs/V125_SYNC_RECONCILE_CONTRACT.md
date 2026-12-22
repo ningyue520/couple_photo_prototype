@@ -23,7 +23,7 @@ The protocol reuses existing `LanControlFrameGuard`-approved `sync_hello` and AE
 
 ### 2.2 Response (AEAD-protected `checkpointCompacted` `SyncOp.payload`)
 - When `_handleLanSyncHelloEvent` receives a non-null `event.reconcileId` from an authorized, non-revoked online peer:
-  - **No silent 0-frame digest shortcut**: If `event.stateDigest == localDigest` and `event.reconcileId != null && event.supportsFilteredCheckpoint`, the sender still emits a 1-chunk confirmation checkpoint (`filteredCheckpointV1: {filteredSchemaVersion: 1}`, `chunkIndex: 0`, `chunkTotal: 1`, `reconcileAckId`, `reconcileBatchId`).
+  - **Explicit reconciliation** always sends the authorized filtered state, even when visible digests match. Digests omit field clocks. Only ordinary hellos can skip replay on a match.
   - **All chunks echo the round**: Every chunk includes `reconcileAckId: event.reconcileId` and a single shared `reconcileBatchId` alongside `chunkIndex` and `chunkTotal`, and all chunks must pass `_fitsFilteredCheckpointBudget` + `SyncSecurityGuard.validateOp` **before** sending chunk 0.
   - **Oversized indivisible entity**: Preflight failure emits 0 frames and no `reconcileAckId`, keeping the receiver fail-closed (`hasInboundGap == true`).
 - **Legacy peers**: Legacy senders ignore `reconcileId` and omit `reconcileAckId`. Their data is still merged normally by CRDT, but **never** clears a gap (no false completion).

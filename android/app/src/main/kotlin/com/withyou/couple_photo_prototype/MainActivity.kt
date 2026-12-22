@@ -141,8 +141,7 @@ class MainActivity : FlutterFragmentActivity() {
             },
             onInvalidateStateWal = {
                 // P1-N2-07: 运行在排他事务锁内、删 txFile 之前，同步清净 WAL、增量 delta 与 V11 同步态（保持幂等、零 UI 线程操作）
-                try { LibraryStateDb.clearAllForContext(applicationContext) } catch (_: Throwable) {}
-                try { File(filesDir, "memories_state.delta.ndjson").delete() } catch (_: Throwable) {}
+                LibraryStateDb.clearAllForContext(applicationContext)
                 try {
                     filesDir.listFiles()?.forEach { candidate ->
                         if (candidate.isFile &&
@@ -153,7 +152,7 @@ class MainActivity : FlutterFragmentActivity() {
                         }
                     }
                 } catch (_: Throwable) {}
-                try { clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir) } catch (_: Throwable) {}
+                clearV11SyncArtifactsForRestore(applicationContext, filesDir, cacheDir)
             },
         )
     }
@@ -196,7 +195,12 @@ class MainActivity : FlutterFragmentActivity() {
     private var coupleSyncInitialized = false
     private val coupleSync by lazy {
         coupleSyncInitialized = true
-        CoupleSyncChannelController(this) { block -> storageGate.withSharedAccess(block) }
+        CoupleSyncChannelController(this) { block ->
+            storageGate.withSharedAccess {
+                if (BackupArchiveEngine.blocksSyncAccess(filesDir)) throw RestoreImportPendingException()
+                block()
+            }
+        }
     }
     @Volatile
     private var qrScannerInitialized = false
@@ -1215,6 +1219,9 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun checkStateAccessDuringRestore(fileName: String) {
+        if (fileName == "memories_state.json" && BackupArchiveEngine.blocksSyncAccess(filesDir)) {
+            throw RestoreImportPendingException()
+        }
         if (fileName == "import_report_history.json" || fileName == "import_triage_state.json") {
             RestoreImportWriteGuard.requireNoPendingRestore(filesDir)
         } else if (BackupArchiveController.hasPendingRestoreTransaction(filesDir)) {
@@ -1227,32 +1234,33 @@ class MainActivity : FlutterFragmentActivity() {
 
     private fun clearV11SyncArtifactsForRestore(appContext: Context, appFilesDir: File, appCacheDir: File) {
         if (coupleSyncInitialized) {
-            try { coupleSync.clearAllForRestore(clearCredentials = true) } catch (_: Throwable) {}
-            return
+            coupleSync.clearAllForRestore(clearCredentials = true)
+        } else {
+            val db = appContext.getDatabasePath(LibraryRelationalSpec.DB_NAME)
+            if (db.exists()) check(appContext.deleteDatabase(LibraryRelationalSpec.DB_NAME))
         }
-        try { appContext.deleteDatabase(LibraryRelationalSpec.DB_NAME) } catch (_: Throwable) {}
         try { ThumbPyramidCache.clearAllInDir(appCacheDir) } catch (_: Throwable) {}
         val snapshotName = CoupleSyncChannelSpec.COUPLE_SPACE_SNAPSHOT_FILE_NAME
-        try { File(appFilesDir, snapshotName).delete() } catch (_: Throwable) {}
-        try { File(appFilesDir, "$snapshotName.bak").delete() } catch (_: Throwable) {}
-        try { File(appFilesDir, "$snapshotName.tmp").delete() } catch (_: Throwable) {}
-        try {
-            appFilesDir.listFiles()?.forEach { candidate ->
-                if (candidate.isFile &&
-                    candidate.name.startsWith("$snapshotName.") &&
-                    candidate.name.endsWith(".tmp")
-                ) {
-                    try { candidate.delete() } catch (_: Throwable) {}
-                }
-            }
-        } catch (_: Throwable) {
+        for (name in listOf(snapshotName, "$snapshotName.bak")) {
+            val file = File(appFilesDir, name)
+            if (file.exists()) check(file.delete())
         }
-        try { File(appFilesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME).deleteRecursively() } catch (_: Throwable) {}
-        try { appContext.getSharedPreferences("withyou_couple_space_keys_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
-        try { appContext.getSharedPreferences("withyou_unbound_tombstones_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
-        try { appContext.getSharedPreferences("withyou_webdav_secure_prefs", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
-        try { appContext.getSharedPreferences("withyou_cloud_session_secure_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
-        try { appContext.getSharedPreferences("withyou_device_revocation_markers_v1", Context.MODE_PRIVATE).edit().clear().commit() } catch (_: Throwable) {}
+        checkNotNull(appFilesDir.listFiles()).forEach { candidate ->
+            if (candidate.isFile && candidate.name.startsWith("$snapshotName.") &&
+                candidate.name.endsWith(".tmp")
+            ) {
+                check(candidate.delete())
+            }
+        }
+        val blobs = File(appFilesDir, CoupleSyncChannelSpec.SYNC_BLOBS_DIR_NAME)
+        if (blobs.exists()) check(blobs.deleteRecursively())
+        for (name in listOf(
+            "withyou_couple_space_keys_v1", "withyou_unbound_tombstones_v1",
+            "withyou_webdav_secure_prefs", "withyou_cloud_session_secure_v1",
+            "withyou_device_revocation_markers_v1",
+        )) {
+            check(appContext.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit())
+        }
         try {
             val ks = KeyStore.getInstance("AndroidKeyStore")
             ks.load(null)
@@ -1262,14 +1270,10 @@ class MainActivity : FlutterFragmentActivity() {
                 "withyou_cloud_session_wrap_v1",
                 "withyou_webdav_cred_key_v1",
             )) {
-                try {
-                    if (ks.containsAlias(alias)) {
-                        ks.deleteEntry(alias)
-                    }
-                } catch (_: Throwable) {
-                }
+                if (ks.containsAlias(alias)) ks.deleteEntry(alias)
             }
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
+            throw java.io.IOException("Secure storage cleanup incomplete")
         }
         val seedBaseNames = listOf(
             ".withyou_space_key_seed.bin",
@@ -1282,18 +1286,15 @@ class MainActivity : FlutterFragmentActivity() {
             wipeAndDeleteFileInPlace(File(appFilesDir, "$seedBase.bak"))
             wipeAndDeleteFileInPlace(File(appFilesDir, "$seedBase.tmp"))
         }
-        try {
-            appFilesDir.listFiles()?.forEach { candidate ->
-                if (!candidate.isFile) return@forEach
-                val matchesSeedTmpOrBak = seedBaseNames.any { seedBase ->
-                    candidate.name.startsWith("$seedBase.") &&
-                        (candidate.name.endsWith(".bak") || candidate.name.endsWith(".tmp"))
-                }
-                if (matchesSeedTmpOrBak) {
-                    wipeAndDeleteFileInPlace(candidate)
-                }
+        checkNotNull(appFilesDir.listFiles()).forEach { candidate ->
+            val matchesSeed = seedBaseNames.any { seedBase ->
+                candidate.name == seedBase || (candidate.name.startsWith("$seedBase.") &&
+                    (candidate.name.endsWith(".bak") || candidate.name.endsWith(".tmp")))
             }
-        } catch (_: Throwable) {
+            if (matchesSeed) {
+                wipeAndDeleteFileInPlace(candidate)
+                check(!candidate.exists())
+            }
         }
     }
 
@@ -1497,6 +1498,7 @@ class MainActivity : FlutterFragmentActivity() {
         val deltaFile = File(filesDir, "memories_state.delta.ndjson")
         return try {
             storageGate.withSharedAccess {
+                if (BackupArchiveEngine.blocksSyncAccess(filesDir)) throw RestoreImportPendingException()
                 if (!deltaFile.isFile || deltaFile.length() <= 0L) {
                     emptyList()
                 } else {

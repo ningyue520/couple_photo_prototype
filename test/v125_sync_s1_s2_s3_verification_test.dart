@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
@@ -716,7 +717,13 @@ void main() {
         var originalChecks = 0;
         final photoHash = 'd' * 64;
         final motionHash = 'e' * 64;
-        final expectedPath = '/user_photos/motion/$photoHash.motion.mp4';
+        final scratch = await Directory.systemTemp.createTemp('motion_ref_test_');
+        addTearDown(() => scratch.delete(recursive: true));
+        final motionDir = await Directory('${scratch.path}/motion').create();
+        final expectedPath =
+            '${motionDir.path}/$photoHash.motion.mp4'.replaceAll('\\', '/');
+        final motionFile = File(expectedPath);
+        await motionFile.writeAsBytes([1, 2, 3]);
         var committed = false;
 
         messenger.setMockMethodCallHandler(storageChannel, (call) async {
@@ -897,6 +904,19 @@ void main() {
         final alreadyRes = await bridge.retrySyncedMotionForPhoto(syncedLive.id);
         expect(alreadyRes.status, SyncedMotionRetryStatus.alreadyLocal);
         expect(downloadCount, 1);
+
+        await bridge.deleteUnauthorizedMotionFile(
+          expectedPath,
+          albumId: 'another_album',
+          photoId: 'another_photo',
+        );
+        expect(await motionFile.exists(), isTrue);
+        await bridge.deleteUnauthorizedMotionFile(
+          expectedPath,
+          albumId: album.albumId,
+          photoId: syncedLive.id,
+        );
+        expect(await motionFile.exists(), isFalse);
       },
     );
 

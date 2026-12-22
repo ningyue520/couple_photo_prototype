@@ -439,38 +439,10 @@ extension CoupleSpaceStorePart09 on CoupleSpaceStore {
         !_mergeEngine.isDeviceRevoked(cleanPeerId) &&
         !_blockedReplayDeviceIds.contains(cleanPeerId);
 
-    if (event.stateDigest != null &&
+    if (!hasReconcileRequest &&
+        event.stateDigest != null &&
         event.stateDigest!.trim().isNotEmpty &&
         event.stateDigest!.trim() == localDigest) {
-      if (!hasReconcileRequest || !event.supportsFilteredCheckpoint) {
-        return;
-      }
-      final now = _nowMsProvider();
-      final batchId = 'rcb_${_myDeviceId}_${now}_${++_localSeq}';
-      final confirmOp = SyncOp(
-        opId: 'cp_filtered_${_myDeviceId}_${now}_${++_localSeq}',
-        spaceId: spaceId,
-        authorMemberId: _myMemberId,
-        deviceId: _myDeviceId,
-        hlc: _hlcClock.nextLocal(),
-        type: SyncOpType.checkpointCompacted,
-        entityId: spaceId,
-        layer: SpaceIsolationLayer.shared,
-        payload: <String, Object?>{
-          'filteredCheckpointV1': const <String, Object?>{
-            'filteredSchemaVersion': 1,
-          },
-          'chunkIndex': 0,
-          'chunkTotal': 1,
-          'reconcileAckId': cleanReconcileId,
-          'reconcileBatchId': batchId,
-        },
-      );
-      if (SyncSecurityGuard.validateOp(confirmOp).isAllowed && canSend()) {
-        await _sendLanHistoryBatch(transport, cleanPeerId, [
-          confirmOp,
-        ], canSend);
-      }
       return;
     }
 

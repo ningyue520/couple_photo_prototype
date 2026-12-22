@@ -427,6 +427,8 @@ object V125EGoogleBackupMigrationNativeTest {
 
             // 3d. Mid-swap write failure -> immediate rollback MUST preserve Library A media, vault, AND local import reports/triage/journals!
             var destructiveOnInvalidateCalls = 0
+            val localOnly = listOf("memories_state.delta.ndjson", "couple_space_state.json", "couple_space_state.json.bak")
+            localOnly.forEach { File(devRb, it).writeText("library-A") }
             var midSwapThrew = false
             try {
                 BackupArchiveEngine.commitRestoreArchive(
@@ -463,7 +465,66 @@ object V125EGoogleBackupMigrationNativeTest {
                     sha256(File(devRb, "media_imports/11111111-1111-4111-8111-111111111111.json")) == origJournalSha,
                 "destructiveCalls=$destructiveOnInvalidateCalls reportExists=${File(devRb, "import_report_history.json").exists()} triageExists=${File(devRb, "import_triage_state.json").exists()}")
 
+            check("F1: Rollback restores old interactions and both pairing snapshots",
+                localOnly.all { File(devRb, it).readText() == "library-A" })
+            run {
+                val files = File(root, "f_partial").apply { mkdirs() }
+                val rb = File(root, "f_partial_rb").apply { mkdirs() }
+                val tx = File(files, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                val partial = File(files, BackupArchiveEngine.ENTRY_RITUALS).apply { writeText("foreign") }
+                tx.writeText(JSONObject().apply {
+                    put("phase", "SWAP_FILES")
+                    put("sessionId", "f_partial")
+                    put("rollbackDir", rb.absolutePath)
+                    put("touchedItems", org.json.JSONArray().put(partial.name))
+                    put("backedUpItems", org.json.JSONArray())
+                }.toString())
+                val failed = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = files, cleanupFailureHook = { it == "delete:" + partial.name },
+                )
+                check("F2: A failed deletion of new-only state keeps rollback recoverable",
+                    failed.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE &&
+                        partial.name in failed.failedItems && partial.exists() && tx.isFile && rb.isDirectory)
+                val retried = BackupArchiveEngine.recoverIncompleteRestoreDetailed(files)
+                check("F3: Retry clears new-only state before closing rollback",
+                    retried.isRolledBack && !partial.exists() && !tx.exists())
+                rb.mkdirs()
+                val plan = JSONObject().apply {
+                    put("phase", "PREPARE")
+                    put("sessionId", "f_prepare")
+                    put("rollbackDir", rb.absolutePath)
+                    put("backedUpItems", org.json.JSONArray().put(partial.name))
+                    put("quarantinedImportItems", org.json.JSONArray().put("import_triage_state.json"))
+                }
+                tx.writeText(plan.toString())
+                val missing = BackupArchiveEngine.recoverIncompleteRestoreDetailed(files)
+                check("F6: PREPARE retains evidence if both live and rollback copies are missing",
+                    missing.status == BackupArchiveEngine.TxRecoveryStatus.ROLLBACK_INCOMPLETE &&
+                        missing.missingRollbackItems.containsAll(listOf(partial.name, "import_triage_state.json")) &&
+                        tx.exists() && rb.exists())
+                partial.writeText("unmoved")
+                File(files, "import_triage_state.json").writeText("unmoved")
+                check("F7: PREPARE accepts unmoved original files",
+                    BackupArchiveEngine.recoverIncompleteRestoreDetailed(files).isRolledBack &&
+                        partial.readText() == "unmoved" && !tx.exists())
+            }
             // === Case 4: Cold-start recovery of COMMITTED tx also cleans leftover old import artifacts ===
+            run {
+                val files = File(root, "f_legacy").apply { mkdirs() }
+                val delta = File(files, localOnly.first()).apply { writeText("ambiguous") }
+                val tx = File(files, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                tx.writeText("""{"sessionId":"f_old","phase":"COMMITTED","touchedItems":[],"backedUpItems":[]}""")
+                val blocked = BackupArchiveEngine.recoverIncompleteRestoreDetailed(
+                    filesDir = files, onInvalidateStateWal = { throw java.io.IOException("cleanup") },
+                )
+                check("F8: Committed cleanup failure blocks old pairing and live delta replay",
+                    !blocked.completedCleanly && tx.exists() && !delta.exists() &&
+                        files.listFiles()!!.any { it.name.startsWith(".restore_delta_") && it.readText() == "ambiguous" } &&
+                        BackupArchiveEngine.blocksSyncAccess(files))
+                val retry = BackupArchiveEngine.recoverIncompleteRestoreDetailed(files)
+                check("F9: Sync resumes only after cleanup succeeds",
+                    retry.completedCleanly && !BackupArchiveEngine.blocksSyncAccess(files))
+            }
             val devCold = File(root, "c4_cold").apply { mkdirs() }
             seedLibrary(devCold, "libA", withVault = false, withImportArtifacts = true)
             val txFile = File(devCold, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
@@ -667,6 +728,7 @@ object V125EGoogleBackupMigrationNativeTest {
                 val devR1d = File(root, "c6d_commit_cleanup_fail").apply { mkdirs() }
                 seedLibrary(devR1d, "libA", withVault = true, withImportArtifacts = true)
                 val rbDirD = File(root, "c6d_rb")
+                localOnly.forEach { File(devR1d, it).writeText("library-A") }
                 var walCalls = 0
                 val commitRes = BackupArchiveEngine.commitRestoreArchive(
                     archiveFile = archiveB,
@@ -681,6 +743,9 @@ object V125EGoogleBackupMigrationNativeTest {
                     cleanupFailureHook = { label -> label == "delete:.tx_import_artifacts" || label == "delete:rollback_dir" },
                 )
                 val txFileD = File(devR1d, BackupArchiveEngine.RESTORE_TX_FILE_NAME)
+                check("F4: Commit isolates old local state before any host cleanup",
+                    localOnly.all { !File(devR1d, it).exists() && File(rbDirD, it).readText() == "library-A" })
+                localOnly.forEach { File(devR1d, it).writeText("library-B") }
                 check(
                     "C6d-1: Normal commit with quarantine/rollback cleanup failure returns COMMITTED_CLEANUP_PENDING without rolling back Library B",
                     commitRes.status == BackupArchiveEngine.TxRecoveryStatus.COMMITTED_CLEANUP_PENDING &&
@@ -759,6 +824,8 @@ object V125EGoogleBackupMigrationNativeTest {
                         bRep.isFile && bTri.isFile && bJnl.isFile,
                     "status=${retry2.status} txExists=${txFileD.exists()} walCalls=$walCalls rep=${bRep.exists()} tri=${bTri.exists()} jnl=${bJnl.exists()}",
                 )
+                check("F5: New interactions and pairing survive both cleanup retries",
+                    localOnly.all { File(devR1d, it).readText() == "library-B" })
             }
 
             // 6e. Directory enumeration failure (listFiles == null) MUST NOT skip cache invalidation, MUST NOT blindly rescan/wipe new Library B records on subsequent retries, and MUST NOT falsely report CLEANED_COMMITTED

@@ -28,6 +28,41 @@ class SyncedMotionRetryResult {
 }
 
 extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
+  @visibleForTesting
+  Future<void> deleteUnauthorizedMotionFile(
+    String path, {
+    required String albumId,
+    required String photoId,
+  }) async {
+    final clean = path.trim();
+    if (clean.isEmpty) return;
+    try {
+      final file = File(clean);
+      if (!await file.exists() ||
+          !libraryStore.isLoaded ||
+          libraryStore.loadFailed ||
+          libraryStore.isStorageFrozen) {
+        return;
+      }
+      for (final album in libraryStore.albums) {
+        for (final photo in album.photos) {
+          if ((album.albumId != albumId || photo.id != photoId) &&
+              photo.motionVideoPath?.trim() == clean) {
+            return;
+          }
+        }
+      }
+      for (final item in libraryStore.trashItems) {
+        if (item.allPhotos.any((photo) => photo.motionVideoPath?.trim() == clean)) {
+          return;
+        }
+      }
+      await file.delete();
+    } catch (_) {
+      // Preserve inaccessible files for later maintenance.
+    }
+  }
+
   Future<Map<String, Object>> _motionDescriptor(
     PhotoItem photo,
     String albumId,
@@ -228,7 +263,11 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
           )) {
         final leakedMotionPath = (meta?['motionVideoPath'] as String?)?.trim() ?? '';
         if (leakedMotionPath.isNotEmpty && !valid()) {
-          _deleteUnauthorizedPersistedFile(leakedMotionPath);
+          unawaited(deleteUnauthorizedMotionFile(
+            leakedMotionPath,
+            albumId: record.albumId,
+            photoId: record.photoId,
+          ));
         }
         return;
       }
@@ -479,7 +518,11 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
             meta,
           )) {
         if (motionPath.isNotEmpty && !valid()) {
-          _deleteUnauthorizedPersistedFile(motionPath);
+          unawaited(deleteUnauthorizedMotionFile(
+            motionPath,
+            albumId: record.albumId,
+            photoId: record.photoId,
+          ));
         }
         return const SyncedMotionRetryResult(
           status: SyncedMotionRetryStatus.downloadFailed,

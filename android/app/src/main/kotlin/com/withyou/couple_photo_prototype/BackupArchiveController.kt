@@ -1778,7 +1778,7 @@ internal class BackupArchiveController(
                 val deletedStaged = !staged.exists() || staged.delete()
                 val deletedDecrypted = !decrypted.exists() || decrypted.delete()
                 val deletedSandbox = !sandbox.exists() || sandbox.deleteRecursively()
-                val deletedRollback = if (activeTxId == sessionId) {
+                val deletedRollback = if (activeTxId == sessionId || BackupArchiveEngine.hasPendingRestoreTransaction(filesDir)) {
                     true
                 } else {
                     !rollback.exists() || rollback.deleteRecursively()
@@ -2102,6 +2102,8 @@ internal class BackupArchiveController(
         restoreTmpRoot.listFiles()?.filter {
             it.name != protectedTxSessionId && it.lastModified() in 1L until cutoff
         }?.forEach { it.deleteRecursively() }
+        // An unreadable transaction cannot identify its only rollback copy.
+        if (BackupArchiveEngine.hasPendingRestoreTransaction(filesDir)) return
         rollbackTmpRoot.listFiles()?.filter {
             it.name != protectedTxSessionId && it.lastModified() in 1L until cutoff
         }?.forEach { it.deleteRecursively() }
