@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart' show BoxHitTestResult, RenderProxySliver, SliverHitTestResult, PaintingContext;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -68,6 +69,8 @@ import 'photo_viewer_page.dart';
 import 'quick_triage_page.dart';
 import 'vault_gate_page.dart';
 
+part 'album/grid_focus.dart';
+
 enum AlbumLayoutMode { editorial, grid }
 
 /// 页面一：沉浸式相册内页（V4 / V11 全尺寸响应式）：
@@ -114,8 +117,76 @@ class AlbumPage extends StatefulWidget {
   State<AlbumPage> createState() => _AlbumPageState();
 }
 
-class _AlbumPageState extends State<AlbumPage> {
-  final ScrollController _scrollController = ScrollController();
+class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMixin {
+  final _scrollController = _AlbumScrollController();
+  _GridFocus? _focus;
+  late final _rowSettle = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 190),
+  );
+
+  void _captureFocus(Offset center, int columns) {
+    _focus = null;
+    _rowSettle.value = 0;
+    if (_scrollController.positions.length != 1) return;
+    final stage = _scrollableStageKey.currentContext?.findRenderObject();
+    if (stage is! RenderBox || !stage.hasSize) return;
+    final bounds = stage.localToGlobal(Offset.zero) & stage.size;
+    var best = double.infinity;
+    GridDragSelectItem? nearestItem;
+    Offset fraction = Offset.zero;
+    double width = 0;
+    for (final entry in _itemKeys.entries) {
+      final ctx = entry.value.currentContext;
+      final box = ctx?.findRenderObject();
+      if (ctx == null || box is! RenderBox || !box.attached ||
+          !box.hasSize || box.size.isEmpty) {
+        continue;
+      }
+      final rect = Rect.fromPoints(box.localToGlobal(Offset.zero),
+          box.localToGlobal(box.size.bottomRight(Offset.zero)));
+      if (!rect.overlaps(bounds) || !rect.isFinite) continue;
+      final nearest = Offset(center.dx.clamp(rect.left, rect.right),
+          center.dy.clamp(rect.top, rect.bottom));
+      final distance = (nearest - center).distanceSquared;
+      if (distance >= best) continue;
+      final item = ctx.findAncestorWidgetOfExactType<GridDragSelectItem>();
+      if (item == null) continue;
+      final point = box.globalToLocal(nearest);
+      nearestItem = item;
+      width = box.size.width;
+      fraction = Offset(point.dx / width, point.dy / box.size.height);
+      best = distance;
+      if (best == 0) break;
+    }
+    if (nearestItem == null) return;
+    final preceding = <int>[];
+    var local = nearestItem.index;
+    var groupLength = _cachedDisplayPhotos.length;
+    for (final chapter in _lastChapters) {
+      if (local < chapter.photos.length) {
+        groupLength = chapter.photos.length;
+        break;
+      }
+      local -= chapter.photos.length;
+      preceding.add(chapter.photos.length);
+    }
+    _focus = _GridFocus(nearestItem.itemKey, nearestItem.index, local,
+        groupLength, preceding, fraction, width, columns, _scrollController.offset);
+  }
+
+  void _alignFocus(int columns) {
+    final focus = _focus;
+    if (focus == null || _scrollController.positions.length != 1 ||
+        focus.index >= _cachedDisplayPhotos.length ||
+        _cachedDisplayPhotos[focus.index].id != focus.id) {
+      return;
+    }
+    final position = _scrollController.position as _AlbumPosition;
+    position.pinchTarget = focus.scroll + focus.y(columns) - focus.y(focus.columns);
+    if (!AppMotion.reduceMotionOf(context)) _rowSettle.value = 1;
+  }
+
   final ScopedPhotoVisibilityNotifier _hiddenSourcePhotoId =
       ScopedPhotoVisibilityNotifier();
   final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
@@ -317,6 +388,7 @@ class _AlbumPageState extends State<AlbumPage> {
         !identical(oldWidget.libraryStore, widget.libraryStore) ||
         !identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore) ||
         !identical(oldWidget.interactionStore, widget.interactionStore)) {
+      _focus = null;
       _cachedLibRev = -1;
       _cachedIntRev = -1;
       _cachedAlbumRef = null;
@@ -348,6 +420,7 @@ class _AlbumPageState extends State<AlbumPage> {
     _chapterDetectThrottleTimer = null;
     _programmaticChapterJumpUnlockTimer?.cancel();
     _programmaticChapterJumpUnlockTimer = null;
+    _rowSettle.dispose();
     _scrollController
       ..removeListener(_onScroll)
       ..dispose();
@@ -2953,6 +3026,7 @@ class _AlbumPageState extends State<AlbumPage> {
           _cachedAlbumRef = album;
           _cachedFilterForChapters = effectiveFilter;
           _cachedChapterSig = nextChapterSig;
+          _focus = null;
           _cachedDayChapters =
               (chapterByDayEnabled && filteredPhotos.isNotEmpty)
               ? List<AlbumDayChapter>.unmodifiable(
@@ -3281,8 +3355,15 @@ class _AlbumPageState extends State<AlbumPage> {
           soundEnabled: widget.libraryStore.pinchDetentSoundEnabled,
           dialTopInset: isTabletLandscape
               ? 18.0
-              : MediaQuery.paddingOf(context).top + 56.0,
+              : MediaQuery.paddingOf(context).top +
+                  (effectivePinned ? 100.0 : 56.0),
+          onPinchStart: (center) => _captureFocus(center, effectiveGridCols),
+          onPinchEnd: () {
+            _focus = null;
+            _rowSettle.reverse();
+          },
           onDetentChanged: (nextCols) {
+            _alignFocus(nextCols);
             if (mounted && _resolveEffectiveGridColumns(windowSpec) != nextCols) {
               _setGridColumns(windowSpec, nextCols);
             }
@@ -3333,6 +3414,7 @@ class _AlbumPageState extends State<AlbumPage> {
                   controller: _scrollController,
                   scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
                   physics: LockableBouncingScrollPhysics(
+                    keepDragRecognizer: true,
                     lockedListenable: scrollLockListenable,
                     secondaryLockedListenable:
                         _dragSelectController.isDraggingListenable,
@@ -3527,14 +3609,21 @@ class _AlbumPageState extends State<AlbumPage> {
                           isTabletLandscape: isTabletLandscape,
                         )
                       else
-                        ..._buildGridSlivers(
-                          album,
-                          displayPhotos,
-                          dayChapters,
-                          theme,
-                          windowSpec: windowSpec,
-                          effectiveGridCols: effectiveGridCols,
-                          effectiveFilter: effectiveFilter,
+                        ValueListenableBuilder<PinchZoomProgress<int>>(
+                          valueListenable: progressListenable,
+                          builder: (_, progress, grid) =>
+                              _PinchGridLayer(progress: progress, child: grid!),
+                          child: SliverMainAxisGroup(
+                            slivers: _buildGridSlivers(
+                              album,
+                              displayPhotos,
+                              dayChapters,
+                              theme,
+                              windowSpec: windowSpec,
+                              effectiveGridCols: effectiveGridCols,
+                              effectiveFilter: effectiveFilter,
+                            ),
+                          ),
                         ),
                       SliverToBoxAdapter(
                         child: _buildClosingFooter(album, theme),
@@ -4572,12 +4661,13 @@ class _AlbumPageState extends State<AlbumPage> {
         );
       }
 
-      return GridDragSelectItem(
+      final item = GridDragSelectItem(
         controller: _isSelecting ? _dragSelectController : null,
         itemKey: photo.id,
         index: globalIndex,
         child: card,
       );
+      return _focus?.positionTile(globalIndex, effectiveGridCols, _rowSettle, item) ?? item;
     }
 
     if (album.chapterByDayEnabled &&
@@ -4626,7 +4716,7 @@ class _AlbumPageState extends State<AlbumPage> {
             crossAxisCount: effectiveGridCols,
             crossAxisSpacing: _gridSpacing,
             mainAxisSpacing: 8,
-            childAspectRatio: 0.92,
+            childAspectRatio: _GridFocus.aspect,
           ),
         );
         slivers.add(
@@ -4656,7 +4746,7 @@ class _AlbumPageState extends State<AlbumPage> {
         crossAxisCount: effectiveGridCols,
         crossAxisSpacing: _gridSpacing,
         mainAxisSpacing: 8,
-        childAspectRatio: 0.92,
+        childAspectRatio: _GridFocus.aspect,
       ),
     );
     return <Widget>[

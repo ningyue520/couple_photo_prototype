@@ -21,11 +21,13 @@ class LockableBouncingScrollPhysics extends BouncingScrollPhysics {
   const LockableBouncingScrollPhysics({
     required this.lockedListenable,
     this.secondaryLockedListenable,
+    this.keepDragRecognizer = false,
     super.parent,
   });
 
   final ValueListenable<bool> lockedListenable;
   final ValueListenable<bool>? secondaryLockedListenable;
+  final bool keepDragRecognizer;
 
   bool get isLocked =>
       lockedListenable.value || (secondaryLockedListenable?.value ?? false);
@@ -35,13 +37,15 @@ class LockableBouncingScrollPhysics extends BouncingScrollPhysics {
     return LockableBouncingScrollPhysics(
       lockedListenable: lockedListenable,
       secondaryLockedListenable: secondaryLockedListenable,
+      keepDragRecognizer: keepDragRecognizer,
       parent: buildParent(ancestor),
     );
   }
 
   @override
   bool shouldAcceptUserOffset(ScrollMetrics position) {
-    if (isLocked) return false;
+    // Resizing while locked otherwise removes the recognizer until another resize.
+    if (isLocked && !keepDragRecognizer) return false;
     return super.shouldAcceptUserOffset(position);
   }
 
@@ -453,6 +457,8 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
     this.stepLog2 = DetentPinchMath.defaultStepLog2,
     this.snapHapticCooldownMs = 42,
     this.dialFadeDelay = const Duration(milliseconds: 550),
+    this.onPinchStart,
+    this.onPinchEnd,
     this.onDetentTransition,
     this.onHapticCue,
     this.onSoundEffect,
@@ -463,6 +469,8 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
   final List<PinchZoomDetent<T>> detents;
   final T activeValue;
   final ValueChanged<T> onDetentChanged;
+  final ValueChanged<Offset>? onPinchStart;
+  final VoidCallback? onPinchEnd;
   final DetentPinchStageBuilder<T> builder;
   final DetentPinchZoomController<T>? controller;
   final bool enabled;
@@ -807,7 +815,8 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }
 
   void _triggerMorphPulse() {
-    if (AppMotion.reduceMotionOf(context)) return;
+    // Repeated canvas pulses make a continuous album pinch look like flashes.
+    if (widget.gridLayout != null || AppMotion.reduceMotionOf(context)) return;
     _morphPulseCtrl.stop();
     unawaited(_morphPulseCtrl.forward(from: 0.0));
   }
@@ -839,6 +848,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }
 
   void _cancelActivePinchImmediate() {
+    if (_controller.progress.isPinching) widget.onPinchEnd?.call();
     _activePointers.clear();
     _settleToken++;
     _signalSettleTimer?.cancel();
@@ -867,6 +877,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }
 
   void _abortPinchFromDidUpdate() {
+    final wasPinching = _controller.progress.isPinching;
     _activePointers.clear();
     _settleToken++;
     _signalSettleTimer?.cancel();
@@ -886,6 +897,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     // 避免在 didUpdateWidget（build 期间）同步写 ValueNotifier / AnimationController 触发 markNeedsBuild 报错。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (wasPinching) widget.onPinchEnd?.call();
       _controller._setScrollLocked(false);
       _syncControllerToIndex(_resolveIndexForValue(widget.activeValue));
       if (_morphOpacityNotifier.value != 0.0) {
@@ -922,6 +934,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       final bool reduceMotion = AppMotion.reduceMotionOf(context);
       final int safeCommitted = prev.committedIndex.clamp(0, _maxIndex);
 
+      widget.onPinchStart?.call(center);
       _pinchStartDistance = math.max(DetentPinchMath.minAnchorDistance, dist);
       _pinchStartCenter = center;
       _pinchBaseTranslation = (resumingFromSettle && !reduceMotion)
@@ -1317,6 +1330,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       widget.onDetentChanged(nextValue);
     }
 
+    widget.onPinchEnd?.call();
     // 仅当全部手指离开时立即解锁滚屏，否则保持锁定直至最后一指抬起或结算完成。
     if (_activePointers.isEmpty) {
       _controller._setScrollLocked(false);
@@ -1458,6 +1472,8 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
           ValueListenableBuilder<PinchZoomProgress<T>>(
             valueListenable: _controller.progressListenable,
             builder: (context, progress, staticChild) {
+              // Album grids transform their own sliver below the pinned controls.
+              if (widget.gridLayout != null) return staticChild!;
               return Transform(
                 alignment: progress.focalAlignment,
                 transform: _buildTransformMatrix(progress),

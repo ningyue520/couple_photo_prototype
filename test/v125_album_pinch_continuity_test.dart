@@ -5,6 +5,7 @@ import 'package:couple_photo_prototype/pages/album_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
 import 'package:couple_photo_prototype/widgets/detent_pinch_zoom_stage.dart';
+import 'package:couple_photo_prototype/widgets/gallery_photo_card.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,15 +13,19 @@ import 'package:material_ui/material_ui.dart';
 import 'helpers/test_fixtures.dart';
 
 void main() {
+  for (final anchored in [false, true]) {
+    testAlbumPinch(anchored);
+  }
+}
+
+void testAlbumPinch(bool anchored) {
   for (final size in [
     const Size(392, 800),
     const Size(800, 392),
     const Size(800, 1100),
     const Size(1200, 800),
   ]) {
-    testWidgets('album pinch keeps painted cell width continuous at $size', (
-      tester,
-    ) async {
+    testWidgets('album pinch continuity $size focus=$anchored', (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = size;
       addTearDown(tester.view.resetDevicePixelRatio);
@@ -44,13 +49,13 @@ void main() {
         closingLine: '',
         chapterByDayEnabled: size.width == 800,
         photos: List.generate(
-          32,
+          anchored ? 120 : 32,
           (i) => PhotoItem(
             id: 'p$i',
             assetPath: path,
             timeLabel: '12:00',
             caption: '',
-            dateLabel: '2026.12.03',
+            dateLabel: anchored ? '2026.12.0${1 + i ~/ 25}' : '2026.12.03',
             aspectHint: 'portrait',
           ),
         ),
@@ -68,22 +73,76 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('网格').first);
       await tester.pumpAndSettle();
-      final grid = find.byType(SliverGrid).first;
+      final controller = tester
+          .widgetList<CustomScrollView>(find.byType(CustomScrollView))
+          .firstWhere(
+            (v) =>
+                v.controller?.hasClients == true &&
+                v.controller!.position.maxScrollExtent > 500,
+          )
+          .controller!;
+      if (anchored) {
+        controller.jumpTo(controller.position.maxScrollExtent * 0.45);
+        await tester.pumpAndSettle();
+      }
+      RenderSliverGrid activeGrid() => find
+          .byType(SliverGrid)
+          .evaluate()
+          .map((e) => e.renderObject as RenderSliverGrid)
+          .firstWhere((g) => g.firstChild != null);
+      final gridFinder = find.byType(SliverGrid).first;
       int columns() =>
-          (tester.widget<SliverGrid>(grid).gridDelegate
+          (tester.widget<SliverGrid>(gridFinder).gridDelegate
                   as SliverGridDelegateWithFixedCrossAxisCount)
               .crossAxisCount;
       double width() {
-        final child = tester.renderObject<RenderSliverGrid>(grid).firstChild!;
+        final child = activeGrid().firstChild!;
         return (child.localToGlobal(Offset(child.size.width, 0)) -
                 child.localToGlobal(Offset.zero))
             .distance;
       }
 
+      final header = find.text('网格').first;
+      final headerCenter = tester.getCenter(header);
       final startCols = columns();
       final startWidth = width();
       final min = size.width < 600 ? 2 : (size.width == 1200 ? 4 : 3);
-      final center = tester.getCenter(find.byType(DetentPinchZoomStage<int>));
+      var center = tester.getCenter(find.byType(DetentPinchZoomStage<int>));
+      String? id;
+      Offset point(String id) {
+        final card = find.byWidgetPredicate(
+          (w) => w is GalleryPhotoCard && w.photo.id == id,
+        );
+        final box = tester.renderObject<RenderBox>(card);
+        return box.localToGlobal(
+          Offset(box.size.width * .4, box.size.height * .55),
+        );
+      }
+
+      if (anchored) {
+        final ids = tester
+            .widgetList<GalleryPhotoCard>(find.byType(GalleryPhotoCard))
+            .map((c) => c.photo.id)
+            .toList();
+        ids.sort(
+          (a, b) => (point(a) - center).distance.compareTo(
+            (point(b) - center).distance,
+          ),
+        );
+        id = ids.first;
+        center = point(id);
+      }
+      State imageState(String key) => tester.state(
+        find
+            .descendant(
+              of: find.byWidgetPredicate(
+                (w) => w is GalleryPhotoCard && w.photo.id == key,
+              ),
+              matching: find.byType(Image),
+            )
+            .first,
+      );
+      final image = id == null ? null : imageState(id);
       final a = await tester.startGesture(
         center - const Offset(90, 0),
         pointer: 1,
@@ -121,14 +180,40 @@ void main() {
         final edge = startCols - min + dir * 0.62;
         final before = await move(edge - dir * 0.0001);
         expect(columns(), startCols);
+        if (id != null) expect((point(id) - center).distance, lessThan(1));
         final after = await move(edge + dir * 0.0001);
         expect(columns(), startCols + dir);
+        if (id != null) expect((point(id) - center).distance, lessThan(1));
+        if (id != null) expect(imageState(id), same(image));
         expect(after, closeTo(before, 1));
+        if (anchored) {
+          expect(
+            (tester.getCenter(header) - headerCenter).distance,
+            lessThan(1),
+          );
+        }
+        await tester.pump(const Duration(milliseconds: 16));
+        final stage = find.byType(DetentPinchZoomStage<int>);
+        final veils = find.descendant(
+          of: stage,
+          matching: find.byWidgetPredicate(
+            (w) => w is ColoredBox && w.color.a > 0 && w.color.a < .3,
+          ),
+        );
+        for (final veil in veils.evaluate()) {
+          final box = veil.renderObject as RenderBox;
+          expect(
+            box.size,
+            isNot(tester.getSize(stage)),
+            reason: 'Full-stage flash',
+          );
+        }
         final reverse = edge - dir * 0.24;
         final returning = await move(reverse + dir * 0.0001);
         expect(columns(), startCols + dir);
         expect(await move(reverse - dir * 0.0001), closeTo(returning, 1));
         expect(columns(), startCols);
+        if (id != null) expect((point(id) - center).distance, lessThan(1));
       }
       final cancel = size.width == 800;
       final target = startCols == min ? min + 1 : startCols - 1;
@@ -141,8 +226,18 @@ void main() {
       await b.up();
       await tester.pumpAndSettle();
       expect(columns(), cancel ? startCols : target);
-      final native = tester.renderObject<RenderSliverGrid>(grid).firstChild!;
+      final native = activeGrid().firstChild!;
       expect(width(), closeTo(cancel ? startWidth : native.size.width, 0.01));
+      if (id != null) {
+        expect(point(id).dy, closeTo(center.dy, 1));
+        final old = controller.offset;
+        await tester.drag(
+          find.byType(DetentPinchZoomStage<int>),
+          const Offset(0, -80),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.offset, greaterThan(old));
+      }
     });
   }
 }
