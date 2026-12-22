@@ -3,6 +3,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $backupPolicySource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchivePolicy.kt'
 $wye1CryptoSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/Wye1CryptoStream.kt'
 $backupEngineSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchiveEngine.kt'
+$backupControllerSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/BackupArchiveController.kt'
 $lanProgressSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/LanMigrationProgress.kt'
 $parserSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/MotionPhotoParser.kt'
 $errorClassifierSource = Join-Path $root 'android/app/src/main/kotlin/com/withyou/couple_photo_prototype/ErrorClassifier.kt'
@@ -105,6 +106,19 @@ object Os {
     $stubSqliteKt = Join-Path $temp 'StubSqlite.kt'
     [IO.File]::WriteAllText($stubSqliteKt, "package android.database.sqlite`nclass SQLiteFullException(message: String = `"full`") : RuntimeException(message)`n", [Text.UTF8Encoding]::new($false))
 
+    $stubActivityKt = Join-Path $temp 'StubActivity.kt'
+    [IO.File]::WriteAllText($stubActivityKt, "package android.app`nopen class Activity { val contentResolver: Any? = null }`n", [Text.UTF8Encoding]::new($false))
+
+    # Extract production BackupPassphraseThrottleStore directly from BackupArchiveController.kt
+    $controllerRaw = [IO.File]::ReadAllText($backupControllerSource, [Text.UTF8Encoding]::new($false))
+    $throttleEnd = $controllerRaw.IndexOf('internal interface MigrationChannels')
+    if ($throttleEnd -lt 0) { throw 'Could not locate BackupPassphraseThrottleStore boundary in BackupArchiveController.kt' }
+    $throttleLines = ($controllerRaw.Substring(0, $throttleEnd) -split "`r?`n") | Where-Object {
+        $_ -notmatch '^import (android\.content\.Intent|android\.graphics\.BitmapFactory|android\.net\.Uri|android\.os\.Build|android\.os\.Handler|android\.os\.Looper|io\.flutter\.)'
+    }
+    $throttleProdKt = Join-Path $temp 'BackupPassphraseThrottleStoreProd.kt'
+    [IO.File]::WriteAllText($throttleProdKt, ($throttleLines -join "`n"), [Text.UTF8Encoding]::new($false))
+
     $stubMediaKt = Join-Path $temp 'StubMedia.kt'
     [IO.File]::WriteAllText($stubMediaKt, @"
 package android.media
@@ -128,6 +142,7 @@ import android.system.Os
 import android.system.OsConstants
 import com.withyou.couple_photo_prototype.BackupArchiveEngine
 import com.withyou.couple_photo_prototype.BackupArchivePolicy
+import com.withyou.couple_photo_prototype.BackupPassphraseThrottleStore
 import com.withyou.couple_photo_prototype.Wye1CryptoStream
 import org.json.JSONArray
 import org.json.JSONObject
@@ -425,6 +440,63 @@ fun main() {
             )
         }
 
+        // F02-A-5 (F-BUG-03): Real production BackupPassphraseThrottleStore.recordFailure under Android Os.rename ENOSPC
+        // must fail closed without deleting or in-place overwriting existing healthy throttle file.
+        run {
+            val d = File(root, "f02a_5_throttle").apply { mkdirs() }
+            val fp = "d".repeat(64)
+            val prevHook = BackupPassphraseThrottleStore.keystoreLookupHookForTests
+            BackupPassphraseThrottleStore.keystoreLookupHookForTests = {
+                BackupPassphraseThrottleStore.KeystoreKeyLookup(
+                    BackupPassphraseThrottleStore.KeystoreLookupStatus.KEY_MISSING,
+                    null,
+                )
+            }
+            try {
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+                val t0 = 1_700_000_000_000L
+                for (i in 1..4) {
+                    BackupPassphraseThrottleStore.recordFailure(d, fp, nowWallMs = t0 + i * 100L, nowMonoMs = 10_000L + i * 100L, currentBootCount = 1)
+                }
+                val throttleFile = File(d, ".withyou_backup_passphrase_throttle_v1.dat")
+                val healthyBefore = throttleFile.readText(StandardCharsets.UTF_8)
+                val inodeWatch = File(d, ".inode_watch.dat")
+                java.nio.file.Files.createLink(inodeWatch.toPath(), throttleFile.toPath())
+
+                Os.renameFaultHook = { _, dst ->
+                    if (dst.endsWith(".withyou_backup_passphrase_throttle_v1.dat")) OsConstants.ENOSPC else null
+                }
+                try {
+                    java.io.FileInputStream(throttleFile).use {
+                        BackupPassphraseThrottleStore.recordFailure(d, fp, nowWallMs = t0 + 900L, nowMonoMs = 10_900L, currentBootCount = 1)
+                    }
+                } finally {
+                    Os.renameFaultHook = null
+                }
+                val tmpLeftovers = d.listFiles()?.filter { it.name.endsWith(".tmp") }.orEmpty()
+                assertTrue(
+                    "F02-A-5a (F-BUG-03): Production BackupPassphraseThrottleStore preserves healthy file & inode on Os.rename ENOSPC",
+                    throttleFile.isFile &&
+                        throttleFile.readText(StandardCharsets.UTF_8) == healthyBefore &&
+                        inodeWatch.readText(StandardCharsets.UTF_8) == healthyBefore &&
+                        tmpLeftovers.isEmpty(),
+                    "exists=${throttleFile.exists()} tmpLeftovers=$tmpLeftovers",
+                )
+
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+                val remMs = BackupPassphraseThrottleStore.checkCooldownRemainingMs(d, fp, nowWallMs = t0 + 500L, nowMonoMs = 10_500L, currentBootCount = 1)
+                assertTrue(
+                    "F02-A-5b (F-BUG-03): Cold restart after ENOSPC verifies prior HMAC without false tamper penalty",
+                    remMs in 1L..2_000L,
+                    "remMs=$remMs",
+                )
+            } finally {
+                Os.renameFaultHook = null
+                BackupPassphraseThrottleStore.keystoreLookupHookForTests = prevHook
+                BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            }
+        }
+
         // =========================================================================
         // PART 2: F-03 & F-04 Full Cross-Library Restore, Formats, Migration & Integrity
         // =========================================================================
@@ -719,6 +791,7 @@ fun main() {
         $jsonStubKt,
         $stubsKt,
         $stubSqliteKt,
+        $stubActivityKt,
         $stubMediaKt,
         $errorClassifierSource,
         $backupPolicySource,
@@ -726,6 +799,7 @@ fun main() {
         $parserSource,
         $lanProgressSource,
         $backupEngineSource,
+        $throttleProdKt,
         $testKt
     )
     & java -cp $compiler org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath $stdlib -jvm-target 17 -d $outJar @sources

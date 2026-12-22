@@ -156,6 +156,65 @@ class V125FGoogleApi24AndIntegrityJvmTest {
     }
 
     @Test
+    fun fBug03_productionThrottleStoreRecordFailurePreservesValidStateAcrossColdRestart() {
+        val tempRoot = Files.createTempDirectory("withyou_f_bug03_prod_").toFile()
+        val fp = "c".repeat(64)
+        val prevHook = BackupPassphraseThrottleStore.keystoreLookupHookForTests
+        BackupPassphraseThrottleStore.keystoreLookupHookForTests = {
+            BackupPassphraseThrottleStore.KeystoreKeyLookup(
+                BackupPassphraseThrottleStore.KeystoreLookupStatus.KEY_MISSING,
+                null,
+            )
+        }
+        try {
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val t0 = 1_700_000_000_000L
+            // Seed a valid signed fallback-seed throttle file (Android unit-test android.jar mocks Os.rename to throw)
+            val seedBytes = ByteArray(32) { (it + 7).toByte() }
+            File(tempRoot, ".withyou_backup_throttle_seed.bin").writeBytes(seedBytes)
+            val entryLine = "$fp|4|${t0 + 2400L}|${t0 + 400L}|12400|1|2000\n"
+            val canonical = "V1|fb\n$entryLine"
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+                init(javax.crypto.spec.SecretKeySpec(seedBytes, "HmacSHA256"))
+            }.doFinal(canonical.toByteArray(StandardCharsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val originalDisk = "${canonical}MAC|$mac\n"
+            val throttleFile = File(tempRoot, ".withyou_backup_passphrase_throttle_v1.dat")
+            throttleFile.writeText(originalDisk, StandardCharsets.UTF_8)
+            val hardlinkWatch = File(tempRoot, ".inode_watch.dat")
+            Files.createLink(hardlinkWatch.toPath(), throttleFile.toPath())
+
+            // In Gradle unit test runtime, android.system.Os.rename throws "not mocked" -> simulates Android Os.rename failure!
+            // Production recordFailure -> persistEntriesLocked MUST fail closed without deleting or in-place overwriting target.
+            BackupPassphraseThrottleStore.recordFailure(
+                filesDir = tempRoot,
+                fingerprint = fp,
+                nowWallMs = t0 + 1_000L,
+                nowMonoMs = 11_000L,
+                currentBootCount = 1,
+            )
+            assertTrue("Existing healthy throttle file must remain on disk", throttleFile.isFile)
+            assertEquals("Existing healthy throttle file must remain intact on Os.rename non-replacement", originalDisk, throttleFile.readText(StandardCharsets.UTF_8))
+            assertEquals("Original inode must NEVER be overwritten in-place by FileOutputStream", originalDisk, hardlinkWatch.readText(StandardCharsets.UTF_8))
+
+            // Cold restart read must verify HMAC cleanly and preserve original cooldown without false tamper penalty
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            val remainingMs = BackupPassphraseThrottleStore.checkCooldownRemainingMs(
+                filesDir = tempRoot,
+                fingerprint = fp,
+                nowWallMs = t0 + 500L,
+                nowMonoMs = 10_500L,
+                currentBootCount = 1,
+            )
+            assertTrue("Original persisted cooldown (1900ms expected) must survive failed update & restart, got $remainingMs", remainingMs in 1500L..2_000L)
+        } finally {
+            BackupPassphraseThrottleStore.keystoreLookupHookForTests = prevHook
+            BackupPassphraseThrottleStore.clearInMemoryForTestsOnly()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun f03_archivePolicyExcludesAllV125ImportAndRestoreAuxFiles() {
         val forbidden = listOf(
             "import_report_history.json",
