@@ -201,34 +201,43 @@ class _AlbumPageState extends State<AlbumPage> {
     return _gridPinchDetents;
   }
 
+  static const double _gridSpacing = 8;
+
+  static EdgeInsets _gridInsets(AppWindowSpec spec) {
+    if (spec.useLeftNavRail) return const EdgeInsets.fromLTRB(12, 0, 16, 0);
+    return EdgeInsets.symmetric(
+      horizontal: spec.isTabletDevice ? spec.horizontalPadding : 16,
+    );
+  }
+
   int _resolveEffectiveGridColumns(AppWindowSpec spec) {
-    final detents = _gridDetentsFor(spec);
-    if (detents.any((d) => d.value == _gridColumns)) {
-      if (spec.isPhoneLandscape) {
-        return spec.gridColumnsForWidth(
-          spec.width - 32.0,
-          targetTileWidth: 168.0,
-          minCols: 3,
-          maxCols: 5,
-        );
-      }
-      return _gridColumns;
+    if (spec.isPhoneLandscape) {
+      return _landscapePhoneColumns ??
+          spec.gridColumnsForWidth(
+            spec.width - 32.0,
+            targetTileWidth: 168.0,
+            minCols: 3,
+            maxCols: 5,
+          );
     }
     if (spec.useLeftNavRail) {
       return _gridColumns.clamp(4, 6);
-    }
-    if (spec.isPhoneLandscape) {
-      return spec.gridColumnsForWidth(
-        spec.width - 32.0,
-        targetTileWidth: 168.0,
-        minCols: 3,
-        maxCols: 5,
-      );
     }
     if (spec.isTabletDevice && spec.isPortrait) {
       return _gridColumns.clamp(3, 5);
     }
     return _gridColumns.clamp(2, 4);
+  }
+
+  void _setGridColumns(AppWindowSpec spec, int columns) {
+    setState(() {
+      _layoutMode = AlbumLayoutMode.grid;
+      if (spec.isPhoneLandscape) {
+        _landscapePhoneColumns = columns;
+      } else {
+        _gridColumns = columns;
+      }
+    });
   }
 
   void _cycleGridColumns(AppWindowSpec spec) {
@@ -238,14 +247,10 @@ class _AlbumPageState extends State<AlbumPage> {
     final int idx = detents.indexWhere((d) => d.value == current);
     final int nextCols = detents[(idx + 1) % detents.length].value;
     V3HapticsBridge.trigger('light_tap');
-    setState(() {
-      if (_layoutMode != AlbumLayoutMode.grid) {
-        _layoutMode = AlbumLayoutMode.grid;
-      }
-      _gridColumns = nextCols;
-    });
+    _setGridColumns(spec, nextCols);
   }
 
+  int? _landscapePhoneColumns;
   AlbumLayoutMode _layoutMode = AlbumLayoutMode.editorial;
   AlbumPhotoFilter _photoFilter = AlbumPhotoFilter.all;
   int _gridColumns = 3;
@@ -986,7 +991,7 @@ class _AlbumPageState extends State<AlbumPage> {
     required double horizontalPadding,
     required double textScale,
   }) {
-    const double spacing = 8.0;
+    const double spacing = _gridSpacing;
     const double aspect = 0.92;
     final double gridW = math.max(
       48.0,
@@ -3263,6 +3268,13 @@ class _AlbumPageState extends State<AlbumPage> {
           theme: theme,
           detents: activeGridDetents,
           activeValue: effectiveGridCols,
+          gridLayout: (
+            spacing: _gridSpacing,
+            horizontalInsets: _gridInsets(windowSpec).horizontal,
+            maxWidth: isTabletPortrait
+                ? windowSpec.contentMaxWidth
+                : double.infinity,
+          ),
           enabled: _layoutMode == AlbumLayoutMode.grid &&
               displayPhotos.isNotEmpty &&
               !_isReordering,
@@ -3271,8 +3283,8 @@ class _AlbumPageState extends State<AlbumPage> {
               ? 18.0
               : MediaQuery.paddingOf(context).top + 56.0,
           onDetentChanged: (nextCols) {
-            if (_gridColumns != nextCols && mounted) {
-              setState(() => _gridColumns = nextCols);
+            if (mounted && _resolveEffectiveGridColumns(windowSpec) != nextCols) {
+              _setGridColumns(windowSpec, nextCols);
             }
           },
           builder: (context, scrollLockListenable, progressListenable) {
@@ -4353,15 +4365,10 @@ class _AlbumPageState extends State<AlbumPage> {
               ? math.min(screenWidth, windowSpec.contentMaxWidth)
               : screenWidth);
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final double leftPad = isTabletLandscape
-        ? 12.0
-        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
-    final double rightPad = isTabletLandscape
-        ? 16.0
-        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
-    final double hPad = isTabletLandscape
-        ? 14.0
-        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
+    final insets = _gridInsets(windowSpec);
+    final leftPad = insets.left;
+    final rightPad = insets.right;
+    final hPad = insets.horizontal / 2;
 
     Widget buildGridTile(PhotoItem photo, int globalIndex) {
       final standardProvider = PhotoImageProviders.sharedGridTile(
@@ -4452,7 +4459,7 @@ class _AlbumPageState extends State<AlbumPage> {
 
       if (_isReordering && effectiveFilter == AlbumPhotoFilter.all) {
         final double tileWidth =
-            ((stageWidth - hPad * 2 - (effectiveGridCols - 1) * 8.0) /
+            ((stageWidth - hPad * 2 - (effectiveGridCols - 1) * _gridSpacing) /
                     effectiveGridCols)
                 .clamp(68.0, 180.0);
         return DragTarget<String>(
@@ -4617,7 +4624,7 @@ class _AlbumPageState extends State<AlbumPage> {
           ),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: effectiveGridCols,
-            crossAxisSpacing: 8,
+            crossAxisSpacing: _gridSpacing,
             mainAxisSpacing: 8,
             childAspectRatio: 0.92,
           ),
@@ -4647,7 +4654,7 @@ class _AlbumPageState extends State<AlbumPage> {
       ),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: effectiveGridCols,
-        crossAxisSpacing: 8,
+        crossAxisSpacing: _gridSpacing,
         mainAxisSpacing: 8,
         childAspectRatio: 0.92,
       ),

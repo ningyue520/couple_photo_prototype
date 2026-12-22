@@ -318,6 +318,8 @@ class DetentPinchMath {
     required List<PinchZoomDetent<T>> detents,
     required int committedIndex,
     required double continuousIndex,
+    double? gridWidth,
+    double spacing = 0,
   }) {
     if (detents.isEmpty) return 1.0;
     final int maxIndex = detents.length - 1;
@@ -341,6 +343,15 @@ class DetentPinchMath {
       final double loLog = math.log(detents[lo].visualColumns);
       final double hiLog = math.log(detents[hi].visualColumns);
       interpCols = math.exp(loLog + (hiLog - loLog) * t);
+    }
+
+    // Preserve the painted tile width when the underlying grid changes rows.
+    // The spacing belongs to the grid and is scaled by the same transform.
+    if (gridWidth != null &&
+        gridWidth > (detents.last.visualColumns - 1) * spacing) {
+      final base = (gridWidth + spacing) / committedCols - spacing;
+      final target = (gridWidth + spacing) / interpCols - spacing;
+      if (target > 0) return target / base;
     }
 
     final double rawRatio = committedCols / math.max(0.4, interpCols);
@@ -438,6 +449,7 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
     this.soundEnabled = true,
     this.showOpticalDial = true,
     this.dialTopInset = 10.0,
+    this.gridLayout,
     this.stepLog2 = DetentPinchMath.defaultStepLog2,
     this.snapHapticCooldownMs = 42,
     this.dialFadeDelay = const Duration(milliseconds: 550),
@@ -457,6 +469,9 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
   final bool soundEnabled;
   final bool showOpticalDial;
   final double dialTopInset;
+  /// Grid-only geometry. Other layouts keep the damped optical scale.
+  final ({double spacing, double horizontalInsets, double maxWidth})?
+      gridLayout;
   final double stepLog2;
   final int snapHapticCooldownMs;
   final Duration dialFadeDelay;
@@ -538,6 +553,24 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       }
     }
     return false;
+  }
+
+  double _visualScale({
+    required List<PinchZoomDetent<T>> detents,
+    required int committedIndex,
+    required double continuousIndex,
+  }) {
+    final grid = widget.gridLayout;
+    final width = grid == null ? null : context.size?.width;
+    return DetentPinchMath.computeVisualScale(
+      detents: detents,
+      committedIndex: committedIndex,
+      continuousIndex: continuousIndex,
+      gridWidth: grid == null || width == null
+          ? null
+          : math.min(width, grid.maxWidth) - grid.horizontalInsets,
+      spacing: grid?.spacing ?? 0,
+    );
   }
 
   double _referenceSpanPxForViewport() {
@@ -922,7 +955,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
           focalTranslation: _pinchBaseTranslation,
           visualScale: reduceMotion
               ? 1.0
-              : DetentPinchMath.computeVisualScale(
+              : _visualScale(
                   detents: activeDetents,
                   committedIndex: safeCommitted,
                   continuousIndex: _anchorContinuousIndex,
@@ -1005,7 +1038,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final double scale = reduceMotion
         ? 1.0
-        : DetentPinchMath.computeVisualScale(
+        : _visualScale(
             detents: activeDetents,
             committedIndex: committed,
             continuousIndex: nextContinuous,
@@ -1184,7 +1217,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final double scale = reduceMotion
         ? 1.0
-        : DetentPinchMath.computeVisualScale(
+        : _visualScale(
             detents: widget.detents,
             committedIndex: committed,
             continuousIndex: nextContinuous,
@@ -1350,7 +1383,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
         ? 1.0
         : (1.0 - (remaining / totalDist)).clamp(0.0, 1.0);
 
-    final double scale = DetentPinchMath.computeVisualScale(
+    final double scale = _visualScale(
       detents: widget.detents,
       committedIndex: safeTarget,
       continuousIndex: z,
