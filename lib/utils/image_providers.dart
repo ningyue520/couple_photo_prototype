@@ -2445,6 +2445,64 @@ class PhotoImageProviders {
     sha256: sha256,
   );
 
+  /// 从已有网格缩略图 [ImageProvider] 提取离散像素桶宽（仅限 120–480px，
+  /// 避免画报等高分辨率 Provider 误用于胶片微缩导航条）。
+  static int? extractGridThumbWidth(ImageProvider? provider) {
+    final int? width = switch (provider) {
+      ResizeImage(:final int? width) => width,
+      FirstFrameImageProvider(:final int? targetWidth) => targetWidth,
+      _DiskThumbnailImageProvider(:final int targetWidth) => targetWidth,
+      _ => null,
+    };
+    if (width == null || width < 120 || width > 480) return null;
+    return width;
+  }
+
+  /// 按已知网格离散桶宽复用与 [sharedGridTile] 完全一致的缓存键。
+  static ImageProvider stillForExactGridWidth(
+    String assetPath, {
+    required int width,
+    bool isAnimated = false,
+    String? diskThumbnailPath,
+    String? sha256,
+  }) {
+    final safeWidth = width.clamp(120, 480);
+    final effectiveAssetPath = resolveEffectivePath(
+      assetPath,
+      preferOriginal: false,
+    );
+    if (!isAnimated) {
+      final preferredThumb = _resolvePreferredDiskThumbPath(
+        tier: PhotoDecodeTier.microGrid,
+        diskThumbnailPath: diskThumbnailPath,
+        sha256: sha256 ?? extractSyncBlobKey(assetPath),
+      );
+      if (preferredThumb != null && preferredThumb != effectiveAssetPath) {
+        return _diskThumbProvider(
+          rawAssetPath: assetPath,
+          thumbPath: preferredThumb,
+          fallbackPath: effectiveAssetPath,
+          width: safeWidth,
+          sha256: sha256 ?? extractSyncBlobKey(assetPath),
+          isHighResViewer: false,
+        );
+      }
+      return _provider(
+        assetPath,
+        safeWidth,
+        preferOriginal: false,
+        isHighResViewer: false,
+      );
+    }
+    return _provider(
+      assetPath,
+      safeWidth,
+      firstFrameOnly: true,
+      preferOriginal: false,
+      isHighResViewer: false,
+    );
+  }
+
   /// V10.0 共享标准网格缩略图入口：
   /// 传入整屏 [logicalScreenWidth] 与 [devicePixelRatio]，在 2 列 / 3 列 / 4 列及月视图之间
   /// 100% 复用同一离散标准像素桶，彻底消除双指段落缩放切列时的重解码卡顿与闪烁；

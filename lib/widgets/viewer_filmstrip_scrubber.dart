@@ -32,6 +32,7 @@ class ViewerFilmstripScrubber extends StatefulWidget {
     this.onPointerTouchChanged,
     this.onFrameTickHaptic,
     this.showForSinglePhoto = false,
+    this.sharedThumbWidth,
   });
 
   final List<LibraryPhotoEntry> entries;
@@ -60,6 +61,9 @@ class ViewerFilmstripScrubber extends StatefulWidget {
   /// 默认仅在 2 张及以上照片时显示，保持单图极简纯粹。
   final bool showForSinglePhoto;
 
+  /// 来源网格的离散像素桶宽（<= 480px 时直接复用主网格已解码缓存，避免重复解码与缓存冲刷）。
+  final int? sharedThumbWidth;
+
   /// 单帧步进宽度（含微间距），供滑扫几何映射与测试校验。
   static const double baseItemWidth = 22.0;
   static const double activeItemWidth = 34.0;
@@ -73,7 +77,7 @@ class ViewerFilmstripScrubber extends StatefulWidget {
 }
 
 class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
-  final ScrollController _scrollController = ScrollController();
+  late final ScrollController _scrollController;
   late final _FilmstripFocusCoordinator _focusCoordinator;
 
   bool _isScrubbing = false;
@@ -87,6 +91,14 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
   void initState() {
     super.initState();
     _lastReportedIndex = widget.currentIndex;
+    final double initialPage = widget.entries.isEmpty
+        ? 0.0
+        : widget.currentIndex
+            .clamp(0, widget.entries.length - 1)
+            .toDouble();
+    _scrollController = ScrollController(
+      initialScrollOffset: initialPage * ViewerFilmstripScrubber.itemExtent,
+    );
     _focusCoordinator = _FilmstripFocusCoordinator(
       initialPage: widget.currentIndex.toDouble(),
     );
@@ -398,6 +410,7 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
                                 photo: photo,
                                 theme: theme,
                                 dpr: dpr,
+                                sharedThumbWidth: widget.sharedThumbWidth,
                                 proximityListenable:
                                     _focusCoordinator.listenableFor(index),
                                 onTap: () => _handleFrameTap(index),
@@ -564,6 +577,7 @@ class _FilmstripFrameCell extends StatelessWidget {
     required this.photo,
     required this.theme,
     required this.dpr,
+    this.sharedThumbWidth,
     required this.proximityListenable,
     required this.onTap,
   });
@@ -577,18 +591,27 @@ class _FilmstripFrameCell extends StatelessWidget {
   final PhotoItem photo;
   final AdaptivePhotoTheme theme;
   final double dpr;
+  final int? sharedThumbWidth;
   final ValueListenable<double> proximityListenable;
   final VoidCallback onTap;
 
   Widget _buildThumbImage() {
-    final ImageProvider provider = PhotoImageProviders.stillForTier(
-      photo.assetPath,
-      tier: PhotoDecodeTier.microGrid,
-      logicalScreenWidth: 160,
-      devicePixelRatio: dpr,
-      isAnimated: photo.isAnimatedImage,
-      sha256: photo.sha256,
-    );
+    final int? sharedW = sharedThumbWidth;
+    final ImageProvider provider = sharedW != null
+        ? PhotoImageProviders.stillForExactGridWidth(
+            photo.assetPath,
+            width: sharedW,
+            isAnimated: photo.isAnimatedImage,
+            sha256: photo.sha256,
+          )
+        : PhotoImageProviders.stillForTier(
+            photo.assetPath,
+            tier: PhotoDecodeTier.microGrid,
+            logicalScreenWidth: 160,
+            devicePixelRatio: dpr,
+            isAnimated: photo.isAnimatedImage,
+            sha256: photo.sha256,
+          );
 
     return photo.isAnimatedImage
         ? _SafeFirstFrameThumb(

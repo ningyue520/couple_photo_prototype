@@ -361,6 +361,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   );
 
   late int _currentIndex;
+  int? _sharedFilmstripThumbWidth;
   late bool _followRelocatedEntries;
   int _lastPageDirection = 1;
   int _precacheEpoch = 0;
@@ -436,6 +437,11 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
     final LibraryPhotoEntry? initialEntry = widget.entries.isNotEmpty
         ? widget.entries[_currentIndex]
         : null;
+    _sharedFilmstripThumbWidth = initialEntry == null
+        ? null
+        : PhotoImageProviders.extractGridThumbWidth(
+            widget.thumbnailProviders[initialEntry.photo.id],
+          );
     MediaReferenceGuard.viewed(initialEntry?.photo.assetPath);
     _coViewingEnabled =
         widget.initialCoViewing &&
