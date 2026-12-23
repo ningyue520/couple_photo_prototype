@@ -4,6 +4,8 @@ import 'package:couple_photo_prototype/models/rituals_model.dart';
 import 'package:couple_photo_prototype/models/text_highlight_span.dart';
 import 'package:couple_photo_prototype/models/time_capsule_model.dart';
 import 'package:couple_photo_prototype/models/voice_note_model.dart';
+import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/duplicate_photo_merge_guard.dart';
 import 'package:couple_photo_prototype/services/rituals_store.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -77,6 +79,44 @@ void main() {
       voiceNote: attachment,
     );
   }
+
+  test(
+    'orphan collection protects completion-only photos after reload',
+    () async {
+      const path = '/data/app/user_photos/only.jpg';
+      final store = await loadStore();
+      await store.completeBucketItem(
+        itemId: 'bucket_001',
+        photoId: 'only',
+        photoPathSnapshot: path,
+      );
+      await store.flushChanges();
+      final restored = await loadStore();
+      expect(restored.collectAllReferencedMediaPaths(), contains(path));
+      final library = AlbumLibraryStore(useDetailedStorage: false);
+      addTearDown(library.dispose);
+      messenger.setMockMethodCallHandler(storage, (_) async => null);
+      await library.load();
+      expect(
+        await collectOrphanProtectionPaths(library, restored),
+        contains(path),
+      );
+      await expectLater(
+        collectOrphanProtectionPaths(library, null),
+        throwsStateError,
+      );
+      messenger.setMockMethodCallHandler(
+        storage,
+        (_) async => {'ok': true, 'exists': true, 'content': '{'},
+      );
+      final corrupt = await loadStore();
+      expect(corrupt.isLoadCorrupted, isTrue);
+      await expectLater(
+        collectOrphanProtectionPaths(library, corrupt),
+        throwsStateError,
+      );
+    },
+  );
 
   test(
     'rejected seal stays absent and retry creates one durable entry',

@@ -359,20 +359,8 @@ class _GallerySettingsSheetContentState
     }
   }
 
-  Future<Set<String>> _collectAllReferencedMediaPaths() async {
-    final activePaths = <String>{};
-    final rituals = widget.ritualsStore;
-    if (rituals != null) {
-      if (!rituals.isLoaded) {
-        try {
-          await rituals.load();
-        } catch (_) {}
-      }
-      activePaths.addAll(rituals.collectAllReferencedMediaPaths());
-    }
-    activePaths.addAll(widget.libraryStore.collectAllActiveMediaPaths());
-    return activePaths;
-  }
+  Future<Set<String>> _collectAllReferencedMediaPaths() =>
+      collectOrphanProtectionPaths(widget.libraryStore, widget.ritualsStore);
 
   VaultStore? _resolveVaultStore({bool listen = true}) {
     if (widget.vaultStore != null) return widget.vaultStore;

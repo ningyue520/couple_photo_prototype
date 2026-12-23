@@ -644,9 +644,13 @@ class RitualsStore extends ChangeNotifier {
     return Set<String>.unmodifiable(names);
   }
 
-  /// 收集所有时光胶囊引用的公开媒体路径（防止伴侣寄来的胶囊附图被孤儿 GC 误删）。
+  /// Include public completion snapshots even if their album entry is absent.
   Set<String> collectAllReferencedMediaPaths() {
     final paths = <String>{};
+    for (final entry in bucketList.completions.values) {
+      final path = entry.photoPathSnapshot?.trim() ?? '';
+      if (_isPublicSafePhotoPath(path)) paths.add(path);
+    }
     for (final capsule in _state.parsedTimeCapsules) {
       for (final raw in capsule.attachedPhotoPaths) {
         final trimmed = raw.trim();

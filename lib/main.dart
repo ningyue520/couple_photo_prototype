@@ -934,10 +934,8 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
               _libraryStore.isLoaded &&
               !_libraryStore.hasUnpersistedChanges &&
               !_ritualsStore.hasUnpersistedChanges,
-          collectActiveMediaPaths: () async => <String>{
-            ..._libraryStore.collectAllActiveMediaPaths(),
-            ..._ritualsStore.collectAllReferencedMediaPaths(),
-          },
+          collectActiveMediaPaths: () =>
+              collectOrphanProtectionPaths(_libraryStore, _ritualsStore),
           purgeOrphanMedia: (paths) => MediaImportService.instance
               .purgeOrphanMedia(paths, clearSearchHistory: false),
         );

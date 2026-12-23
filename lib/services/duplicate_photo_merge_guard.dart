@@ -383,6 +383,24 @@ Future<int> runStartupDuplicateMaintenanceLocked({
   ).then((result) => result.repaired);
 }
 
+/// A missing or uncommitted reference source cannot authorize orphan removal.
+Future<Set<String>> collectOrphanProtectionPaths(
+  AlbumLibraryStore library,
+  RitualsStore? rituals,
+) async {
+  if (rituals == null) throw StateError('Missing ritual references');
+  if (!rituals.isLoaded) await rituals.load();
+  if (!library.isLoaded ||
+      library.hasUnpersistedChanges ||
+      rituals.hasUnpersistedChanges) {
+    throw StateError('Media references are unavailable');
+  }
+  return {
+    ...library.collectAllActiveMediaPaths(),
+    ...rituals.collectAllReferencedMediaPaths(),
+  };
+}
+
 Future<({int repaired, T? report})> runLockedDuplicateMaintenanceAndOrphanPurge<T>({
   required AlbumLibraryStore libraryStore,
   required Future<Set<String>> Function() collectActiveMediaPaths,
