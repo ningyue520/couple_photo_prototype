@@ -170,6 +170,24 @@ object MotionPhotoParser {
         val source: String,
     )
 
+    class MotionExtractionException(
+        val code: String,
+        message: String,
+        cause: Throwable? = null,
+    ) : java.io.IOException(message, cause) {
+        companion object {
+            const val CODE_DISK_FULL = "disk_full"
+            const val CODE_PERMISSION_DENIED = "permission_denied"
+            const val CODE_IO_ERROR = "io_error"
+        }
+    }
+
+    private sealed class CandidateExtractionOutcome {
+        data class Extracted(val metadata: MotionMediaMetadata) : CandidateExtractionOutcome()
+        object RejectedByProbe : CandidateExtractionOutcome()
+        data class FailedIo(val exception: MotionExtractionException) : CandidateExtractionOutcome()
+    }
+
     data class MotionMediaMetadata(
         val mediaType: String,
         val motionVideoPath: String? = null,
@@ -211,14 +229,69 @@ object MotionPhotoParser {
         tempVideoFile: File = companionTempFile(photoFile),
         precomputedCandidates: List<EmbeddedVideoRange>? = null,
         videoProbe: (File) -> MotionVideoInfo? = ::probeWithAndroidMediaMetadataRetriever,
+    ): MotionMediaMetadata = inspectAndExtractInternal(
+        photoFile = photoFile,
+        targetVideoFile = targetVideoFile,
+        tempVideoFile = tempVideoFile,
+        precomputedCandidates = precomputedCandidates,
+        videoProbe = videoProbe,
+        failOnExtractionError = false,
+        usableSpaceProvider = { it.usableSpace },
+        renameFile = ::atomicRenameFile,
+    )
+
+    /**
+     * 导入与恢复严格模式：仅对无实况特征或解码探针明确否定的图片归为 `"still"`；
+     * 对已确认含有效内嵌 MP4 容器但在提取写入、空间检查或原子重命名阶段发生的存储故障
+     * 抛出 [MotionExtractionException]，绝不静默降级为静图。
+     */
+    fun inspectAndExtractStrict(
+        photoFile: File,
+        targetVideoFile: File = companionVideoFile(photoFile),
+        tempVideoFile: File = companionTempFile(photoFile),
+        precomputedCandidates: List<EmbeddedVideoRange>? = null,
+        usableSpaceProvider: (File) -> Long = { it.usableSpace },
+        renameFile: (File, File) -> Boolean = ::atomicRenameFile,
+        videoProbe: (File) -> MotionVideoInfo? = ::probeWithAndroidMediaMetadataRetriever,
+    ): MotionMediaMetadata = inspectAndExtractInternal(
+        photoFile = photoFile,
+        targetVideoFile = targetVideoFile,
+        tempVideoFile = tempVideoFile,
+        precomputedCandidates = precomputedCandidates,
+        videoProbe = videoProbe,
+        failOnExtractionError = true,
+        usableSpaceProvider = usableSpaceProvider,
+        renameFile = renameFile,
+    )
+
+    private fun inspectAndExtractInternal(
+        photoFile: File,
+        targetVideoFile: File,
+        tempVideoFile: File,
+        precomputedCandidates: List<EmbeddedVideoRange>?,
+        videoProbe: (File) -> MotionVideoInfo?,
+        failOnExtractionError: Boolean,
+        usableSpaceProvider: (File) -> Long,
+        renameFile: (File, File) -> Boolean,
     ): MotionMediaMetadata {
         if (!photoFile.isFile || photoFile.length() < 12L) {
             return MotionMediaMetadata(MEDIA_TYPE_STILL)
         }
         return try {
-            // 断点恢复幂等复用：若伴生视频已存在且可正常解码，直接复用元数据。
+            // 断点恢复幂等复用：仅在已有伴生文件为常规非空文件、未发生 MP4 截断且可正常解码时直接复用。
+            if (targetVideoFile.isDirectory) {
+                if (failOnExtractionError) {
+                    throw MotionExtractionException(
+                        MotionExtractionException.CODE_IO_ERROR,
+                        "Motion companion destination is a directory",
+                    )
+                }
+                return MotionMediaMetadata(MEDIA_TYPE_STILL)
+            }
             if (targetVideoFile.isFile && targetVideoFile.length() > 0L) {
-                val existingInfo = safeProbe(targetVideoFile, videoProbe)
+                val structurallyOk = !startsWithMp4FtypBox(targetVideoFile) ||
+                    isStructurallyValidMp4File(targetVideoFile)
+                val existingInfo = if (structurallyOk) safeProbe(targetVideoFile, videoProbe) else null
                 if (existingInfo != null) {
                     return MotionMediaMetadata(
                         mediaType = MEDIA_TYPE_MOTION_PHOTO,
@@ -230,10 +303,23 @@ object MotionPhotoParser {
                         motionRotation = existingInfo.rotation,
                     )
                 }
-                targetVideoFile.delete()
+                if (!targetVideoFile.delete() && failOnExtractionError) {
+                    throw MotionExtractionException(
+                        MotionExtractionException.CODE_IO_ERROR,
+                        "Failed to remove invalid existing motion companion",
+                    )
+                }
+            } else if (targetVideoFile.exists()) {
+                if (!targetVideoFile.delete() && failOnExtractionError) {
+                    throw MotionExtractionException(
+                        MotionExtractionException.CODE_IO_ERROR,
+                        "Failed to remove empty existing motion companion",
+                    )
+                }
             }
 
-            val header = readHeaderBytes(photoFile, 12) ?: return MotionMediaMetadata(MEDIA_TYPE_STILL)
+            val header = readHeaderBytes(photoFile, 12, failOnIoError = failOnExtractionError)
+                ?: return MotionMediaMetadata(MEDIA_TYPE_STILL)
 
             if (isGifHeader(header)) {
                 val animated = isAnimatedGif(photoFile)
@@ -250,23 +336,56 @@ object MotionPhotoParser {
                 return MotionMediaMetadata(if (animated) MEDIA_TYPE_ANIMATED_PNG else MEDIA_TYPE_STILL)
             }
 
-            val candidates = precomputedCandidates ?: findEmbeddedVideoCandidates(photoFile)
+            val candidates = precomputedCandidates ?: findEmbeddedVideoCandidatesInternal(
+                photoFile = photoFile,
+                failOnIoError = failOnExtractionError,
+            )
+            var firstExtractionFailure: MotionExtractionException? = null
             for (candidate in candidates) {
-                val extracted = extractAndVerifyCandidate(
-                    photoFile = photoFile,
-                    range = candidate,
-                    targetVideoFile = targetVideoFile,
-                    tempVideoFile = tempVideoFile,
-                    videoProbe = videoProbe,
-                )
-                if (extracted != null) {
-                    return extracted
+                when (
+                    val outcome = extractAndVerifyCandidate(
+                        photoFile = photoFile,
+                        range = candidate,
+                        targetVideoFile = targetVideoFile,
+                        tempVideoFile = tempVideoFile,
+                        videoProbe = videoProbe,
+                        usableSpaceProvider = usableSpaceProvider,
+                        renameFile = renameFile,
+                    )
+                ) {
+                    is CandidateExtractionOutcome.Extracted -> return outcome.metadata
+                    is CandidateExtractionOutcome.RejectedByProbe -> continue
+                    is CandidateExtractionOutcome.FailedIo -> {
+                        if (firstExtractionFailure == null) {
+                            firstExtractionFailure = outcome.exception
+                        }
+                    }
                 }
+            }
+            if (failOnExtractionError && firstExtractionFailure != null) {
+                throw firstExtractionFailure
             }
 
             MotionMediaMetadata(MEDIA_TYPE_STILL)
-        } catch (_: Exception) {
-            tempVideoFile.delete()
+        } catch (e: MotionExtractionException) {
+            if (tempVideoFile.isFile) {
+                tempVideoFile.delete()
+            }
+            if (failOnExtractionError) {
+                throw e
+            }
+            MotionMediaMetadata(MEDIA_TYPE_STILL)
+        } catch (e: Exception) {
+            if (tempVideoFile.isFile) {
+                tempVideoFile.delete()
+            }
+            if (failOnExtractionError) {
+                throw MotionExtractionException(
+                    classifyExtractionFailureCode(e),
+                    e.message ?: "Motion extraction failed",
+                    e,
+                )
+            }
             MotionMediaMetadata(MEDIA_TYPE_STILL)
         }
     }
@@ -657,7 +776,13 @@ object MotionPhotoParser {
      * 3. XMP V1 (`GCamera:MicroVideo` / `MotionPhotoOffset` / `LivePhotoOffset` + 偏移边界容错对齐)
      * 4. 尾部 MP4 `ftyp` 签名扫描二级兜底（兼容国产机与 HEIC/HEIF 实况）
      */
-    fun findEmbeddedVideoCandidates(photoFile: File): List<EmbeddedVideoRange> {
+    fun findEmbeddedVideoCandidates(photoFile: File): List<EmbeddedVideoRange> =
+        findEmbeddedVideoCandidatesInternal(photoFile, failOnIoError = false)
+
+    private fun findEmbeddedVideoCandidatesInternal(
+        photoFile: File,
+        failOnIoError: Boolean,
+    ): List<EmbeddedVideoRange> {
         if (!photoFile.isFile) return emptyList()
         val fileSize = photoFile.length()
         if (fileSize < MIN_EMBEDDED_MP4_OFFSET + MIN_EMBEDDED_MP4_LENGTH || fileSize > MAX_MOTION_SCAN_FILE_BYTES) {
@@ -724,7 +849,14 @@ object MotionPhotoParser {
 
                 validated
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (failOnIoError && (e is java.io.IOException || e is SecurityException)) {
+                throw MotionExtractionException(
+                    classifyExtractionFailureCode(e),
+                    e.message ?: "Failed reading photo during motion inspection",
+                    e,
+                )
+            }
             emptyList()
         }
     }
@@ -759,82 +891,190 @@ object MotionPhotoParser {
         return hits
     }
 
+    private fun classifyExtractionFailureCode(error: Throwable?): String {
+        var cur = error
+        var depth = 0
+        while (cur != null && depth < 16) {
+            if (cur is MotionExtractionException) return cur.code
+            if (cur is SecurityException) return MotionExtractionException.CODE_PERMISSION_DENIED
+            val msg = cur.message?.lowercase().orEmpty()
+            if (msg.contains("enospc") ||
+                msg.contains("no space left") ||
+                msg.contains("disk full") ||
+                msg.contains("not enough space") ||
+                msg.contains("insufficient storage") ||
+                msg.contains("edquot")
+            ) {
+                return MotionExtractionException.CODE_DISK_FULL
+            }
+            if (msg.contains("permission denied") ||
+                msg.contains("eacces") ||
+                msg.contains("eperm")
+            ) {
+                return MotionExtractionException.CODE_PERMISSION_DENIED
+            }
+            cur = cur.cause
+            depth++
+        }
+        return MotionExtractionException.CODE_IO_ERROR
+    }
+
     private fun extractAndVerifyCandidate(
         photoFile: File,
         range: EmbeddedVideoRange,
         targetVideoFile: File,
         tempVideoFile: File,
         videoProbe: (File) -> MotionVideoInfo?,
-    ): MotionMediaMetadata? {
-        tempVideoFile.delete()
+        usableSpaceProvider: (File) -> Long,
+        renameFile: (File, File) -> Boolean,
+    ): CandidateExtractionOutcome {
+        if (tempVideoFile.isDirectory) {
+            return CandidateExtractionOutcome.FailedIo(
+                MotionExtractionException(
+                    MotionExtractionException.CODE_IO_ERROR,
+                    "Motion temporary path is a directory",
+                ),
+            )
+        }
+        if (tempVideoFile.exists() && !tempVideoFile.delete()) {
+            return CandidateExtractionOutcome.FailedIo(
+                MotionExtractionException(
+                    MotionExtractionException.CODE_IO_ERROR,
+                    "Failed to delete stale motion temporary file",
+                ),
+            )
+        }
+        if (targetVideoFile.isDirectory) {
+            return CandidateExtractionOutcome.FailedIo(
+                MotionExtractionException(
+                    MotionExtractionException.CODE_IO_ERROR,
+                    "Motion companion target is a directory",
+                ),
+            )
+        }
         var committed = false
         try {
-            val copied = copyRangeToTempFile(photoFile, range.offset, range.length, tempVideoFile)
-            if (!copied) {
-                tempVideoFile.delete()
-                return null
+            copyRangeToTempFileStrict(
+                sourceFile = photoFile,
+                offset = range.offset,
+                length = range.length,
+                tempFile = tempVideoFile,
+                usableSpaceProvider = usableSpaceProvider,
+            )
+            val renamed = try {
+                renameFile(tempVideoFile, targetVideoFile)
+            } catch (e: Throwable) {
+                throw MotionExtractionException(
+                    classifyExtractionFailureCode(e),
+                    e.message ?: "Failed to rename extracted motion companion",
+                    e,
+                )
             }
-            if (!atomicRenameFile(tempVideoFile, targetVideoFile)) {
-                tempVideoFile.delete()
-                return null
+            if (!renamed || !targetVideoFile.isFile || targetVideoFile.length() != range.length) {
+                if (targetVideoFile.isFile) {
+                    targetVideoFile.delete()
+                }
+                throw MotionExtractionException(
+                    MotionExtractionException.CODE_IO_ERROR,
+                    "Failed to commit extracted motion companion",
+                )
             }
             committed = true
 
             val info = safeProbe(targetVideoFile, videoProbe)
             if (info == null || info.durationMs <= 0) {
                 targetVideoFile.delete()
-                return null
+                committed = false
+                return CandidateExtractionOutcome.RejectedByProbe
             }
-            return MotionMediaMetadata(
-                mediaType = MEDIA_TYPE_MOTION_PHOTO,
-                motionVideoPath = targetVideoFile.absolutePath,
-                motionDurationMs = info.durationMs,
-                hasMotionAudio = info.hasAudio,
-                motionWidth = info.width,
-                motionHeight = info.height,
-                motionRotation = info.rotation,
+            return CandidateExtractionOutcome.Extracted(
+                MotionMediaMetadata(
+                    mediaType = MEDIA_TYPE_MOTION_PHOTO,
+                    motionVideoPath = targetVideoFile.absolutePath,
+                    motionDurationMs = info.durationMs,
+                    hasMotionAudio = info.hasAudio,
+                    motionWidth = info.width,
+                    motionHeight = info.height,
+                    motionRotation = info.rotation,
+                ),
             )
-        } catch (_: Exception) {
-            if (committed) {
+        } catch (e: MotionExtractionException) {
+            if (committed && targetVideoFile.isFile) {
                 targetVideoFile.delete()
             }
-            tempVideoFile.delete()
-            return null
+            if (tempVideoFile.isFile) {
+                tempVideoFile.delete()
+            }
+            return CandidateExtractionOutcome.FailedIo(e)
+        } catch (e: Exception) {
+            if (committed && targetVideoFile.isFile) {
+                targetVideoFile.delete()
+            }
+            if (tempVideoFile.isFile) {
+                tempVideoFile.delete()
+            }
+            return CandidateExtractionOutcome.FailedIo(
+                MotionExtractionException(
+                    classifyExtractionFailureCode(e),
+                    e.message ?: "Motion companion extraction I/O failure",
+                    e,
+                ),
+            )
         } finally {
-            if (!committed) {
+            if (!committed && tempVideoFile.isFile) {
                 tempVideoFile.delete()
             }
         }
     }
 
     private fun atomicRenameFile(source: File, target: File): Boolean {
+        if (target.isDirectory) return false
         val renameMethod = osRenameMethod
         if (renameMethod != null) {
             try {
                 renameMethod.invoke(null, source.absolutePath, target.absolutePath)
-                return true
+                if (target.isFile && !source.exists()) {
+                    return true
+                }
             } catch (_: Throwable) {
             }
         }
-        if (target.exists()) {
-            target.delete()
+        if (target.isFile) {
+            if (!target.delete()) return false
+        } else if (target.exists()) {
+            return false
         }
         return source.renameTo(target)
     }
 
-    private fun copyRangeToTempFile(
+    private fun copyRangeToTempFileStrict(
         sourceFile: File,
         offset: Long,
         length: Long,
         tempFile: File,
-    ): Boolean {
-        if (offset < MIN_EMBEDDED_MP4_OFFSET || length < MIN_EMBEDDED_MP4_LENGTH) return false
-        if (offset + length > sourceFile.length()) return false
+        usableSpaceProvider: (File) -> Long,
+    ) {
+        if (offset < MIN_EMBEDDED_MP4_OFFSET || length < MIN_EMBEDDED_MP4_LENGTH || offset + length > sourceFile.length()) {
+            throw MotionExtractionException(
+                MotionExtractionException.CODE_IO_ERROR,
+                "Invalid embedded motion video range",
+            )
+        }
         val parentDir = tempFile.parentFile
-        parentDir?.mkdirs()
-        val usableSpace = parentDir?.usableSpace ?: 0L
-        if (usableSpace > 0L && usableSpace < length + EXTRACT_SPACE_SAFETY_MARGIN_BYTES) {
-            return false
+        if (parentDir != null) {
+            if (!parentDir.exists() && !parentDir.mkdirs() && !parentDir.isDirectory) {
+                throw MotionExtractionException(
+                    MotionExtractionException.CODE_IO_ERROR,
+                    "Failed to create motion staging directory",
+                )
+            }
+            val usableSpace = usableSpaceProvider(parentDir)
+            if (usableSpace < length + EXTRACT_SPACE_SAFETY_MARGIN_BYTES) {
+                throw MotionExtractionException(
+                    MotionExtractionException.CODE_DISK_FULL,
+                    "Insufficient storage space for motion companion extraction",
+                )
+            }
         }
         var totalWritten = 0L
         RandomAccessFile(sourceFile, "r").use { raf ->
@@ -845,7 +1085,12 @@ object MotionPhotoParser {
                 while (remaining > 0L) {
                     val toRead = minOf(remaining, buffer.size.toLong()).toInt()
                     val read = raf.read(buffer, 0, toRead)
-                    if (read <= 0) return false
+                    if (read <= 0) {
+                        throw MotionExtractionException(
+                            MotionExtractionException.CODE_IO_ERROR,
+                            "Unexpected EOF while extracting motion companion",
+                        )
+                    }
                     out.write(buffer, 0, read)
                     remaining -= read.toLong()
                     totalWritten += read.toLong()
@@ -857,7 +1102,90 @@ object MotionPhotoParser {
                 }
             }
         }
-        return totalWritten == length && tempFile.length() == length
+        if (totalWritten != length || !tempFile.isFile || tempFile.length() != length) {
+            throw MotionExtractionException(
+                MotionExtractionException.CODE_IO_ERROR,
+                "Truncated motion companion write",
+            )
+        }
+    }
+
+    internal fun startsWithMp4FtypBox(file: File): Boolean {
+        if (!file.isFile || file.length() < 8L) return false
+        return try {
+            val header = readHeaderBytes(file, 8) ?: return false
+            val boxSize = readUInt32BE(header, 0)
+            boxSize in 16L..256L &&
+                header[4] == 'f'.code.toByte() &&
+                header[5] == 't'.code.toByte() &&
+                header[6] == 'y'.code.toByte() &&
+                header[7] == 'p'.code.toByte()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun isStructurallyValidMp4File(file: File): Boolean {
+        if (!file.isFile) return false
+        val fileSize = file.length()
+        if (fileSize < MIN_EMBEDDED_MP4_LENGTH) return false
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val ftypHeader = ByteArray(16)
+                raf.seek(0L)
+                raf.readFully(ftypHeader)
+                val ftypSize = readUInt32BE(ftypHeader, 0)
+                if (ftypSize !in 16L..256L || ftypSize > fileSize) return false
+                if (ftypHeader[4] != 'f'.code.toByte() ||
+                    ftypHeader[5] != 't'.code.toByte() ||
+                    ftypHeader[6] != 'y'.code.toByte() ||
+                    ftypHeader[7] != 'p'.code.toByte()
+                ) {
+                    return false
+                }
+                val ftypBytes = ByteArray(ftypSize.toInt())
+                raf.seek(0L)
+                raf.readFully(ftypBytes)
+                if (!hasValidVideoBrand(ftypBytes)) return false
+
+                var pos = 0L
+                var hasMoov = false
+                var hasMdat = false
+                var boxCount = 0
+                val boxHeader = ByteArray(8)
+                val extSizeBytes = ByteArray(8)
+
+                while (pos < fileSize && boxCount < MAX_MP4_TOP_LEVEL_BOXES) {
+                    if (pos + 8L > fileSize) return false
+                    boxCount++
+                    raf.seek(pos)
+                    raf.readFully(boxHeader)
+                    val rawSize = readUInt32BE(boxHeader, 0)
+                    if (!isPrintableAscii(boxHeader, 4, 4)) return false
+                    val boxType = String(boxHeader, 4, 4, StandardCharsets.US_ASCII)
+                    if (boxType !in KNOWN_MP4_TOP_BOXES) return false
+
+                    val boxSize: Long = when (rawSize) {
+                        0L -> fileSize - pos
+                        1L -> {
+                            if (pos + 16L > fileSize) return false
+                            raf.readFully(extSizeBytes)
+                            val ext = readUInt64BE(extSizeBytes, 0)
+                            if (ext < 16L) return false
+                            ext
+                        }
+                        else -> rawSize
+                    }
+                    if (boxSize < 8L || pos + boxSize > fileSize) return false
+                    if (boxType == "moov") hasMoov = true
+                    if (boxType == "mdat") hasMdat = true
+                    pos += boxSize
+                }
+                pos == fileSize && hasMoov && hasMdat
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun extractXmpBlocks(raf: RandomAccessFile, fileSize: Long): List<String> {
@@ -1343,12 +1671,23 @@ object MotionPhotoParser {
         }
     }
 
-    private fun readHeaderBytes(file: File, count: Int): ByteArray? = try {
+    private fun readHeaderBytes(
+        file: File,
+        count: Int,
+        failOnIoError: Boolean = false,
+    ): ByteArray? = try {
         FileInputStream(file).use { input ->
             val buf = ByteArray(count)
             if (readFully(input, buf)) buf else null
         }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        if (failOnIoError && (e is java.io.IOException || e is SecurityException)) {
+            throw MotionExtractionException(
+                classifyExtractionFailureCode(e),
+                e.message ?: "Failed reading photo header",
+                e,
+            )
+        }
         null
     }
 
