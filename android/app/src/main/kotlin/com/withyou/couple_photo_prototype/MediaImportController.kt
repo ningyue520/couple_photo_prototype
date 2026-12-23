@@ -794,43 +794,13 @@ class MediaImportController(
     }
 
     private fun commitStagedFileIntoPhotosDir(staged: File, target: File) {
-        photosDir.mkdirs()
-        try {
-            Os.rename(staged.absolutePath, target.absolutePath)
-            return
-        } catch (_: Throwable) {
-        }
-        // 跨分区 EXDEV 回退：在目标目录同级写入 .commit.part + fd.sync 后原子 Os.rename
-        val commitPart = File(photosDir, "${target.name}.commit.part")
-        var moved = false
-        try {
-            val usable = photosDir.usableSpace
-            if (usable < staged.length() + SPACE_SAFETY_MARGIN_BYTES) {
-                throw CodedMediaException(ErrorClassifier.CODE_DISK_FULL, "Insufficient space for atomic photo commit")
-            }
-            BufferedInputStream(FileInputStream(staged), COPY_BUFFER_SIZE).use { input ->
-                FileOutputStream(commitPart).use { out ->
-                    val buf = ByteArray(COPY_BUFFER_SIZE)
-                    while (true) {
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        out.write(buf, 0, read)
-                    }
-                    out.flush()
-                    try {
-                        out.fd.sync()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-            Os.rename(commitPart.absolutePath, target.absolutePath)
-            moved = true
-            staged.delete()
-        } finally {
-            if (!moved) {
-                commitPart.delete()
-            }
-        }
+        commitStagedFileAtomically(
+            staged = staged,
+            target = target,
+            photosDir = photosDir,
+            spaceSafetyMarginBytes = SPACE_SAFETY_MARGIN_BYTES,
+            renameOp = { src, dst -> Os.rename(src, dst) },
+        )
     }
 
     private fun importFile(
@@ -913,9 +883,10 @@ class MediaImportController(
                 }
             }
 
-            // 在锁外完成实况探测/伴生视频提取与 WebP 缩略图构建
+            // 在锁外完成实况探测/伴生视频提取与 WebP 缩略图构建（严格模式：有效实况提取写入/空间/重命名失败绝不静默降级为静图或跳过）
+            error = "copy_failed"
             val stagedMotionMeta = if (!isCapture && !transcodedStill) {
-                MotionPhotoParser.inspectAndExtract(
+                MotionPhotoParser.inspectAndExtractStrict(
                     photoFile = candidateToCommit,
                     targetVideoFile = stagingMotionVideo,
                     tempVideoFile = stagingMotionTemp,
@@ -979,8 +950,12 @@ class MediaImportController(
                     commitStagedFileIntoPhotosDir(candidateToCommit, finalFile)
                     committedPhoto = true
                     if (stagedMotionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO) {
+                        val expectedMotionBytes = stagingMotionVideo.length()
                         commitStagedFileIntoPhotosDir(stagingMotionVideo, finalMotionVideo)
-                        if (!finalMotionVideo.isFile || finalMotionVideo.length() <= 0L) {
+                        if (!finalMotionVideo.isFile ||
+                            finalMotionVideo.length() <= 0L ||
+                            finalMotionVideo.length() != expectedMotionBytes
+                        ) {
                             throw java.io.IOException("Motion companion is unavailable")
                         }
                         committedMotion = true
@@ -1027,18 +1002,24 @@ class MediaImportController(
             if (committedPhoto) {
                 cleanupCommittedImportOnRecordFailure(finalFile, finalMotionVideo)
             }
-            val classified = ErrorClassifier.classify(exception, error)
+            val classified = if (exception is MotionPhotoParser.MotionExtractionException) {
+                ErrorClassifier.classify(exception.cause, exception.code)
+            } else {
+                ErrorClassifier.classify(exception, error)
+            }
             ErrorClassifier.DiagnosticRing.record("media_import", "import_file", classified)
             return itemError(index, classified)
         } finally {
             if (!committedPhoto) {
-                if (candidateToCommit !== temporary) candidateToCommit.delete()
-                temporary.delete()
+                if (candidateToCommit !== temporary && candidateToCommit.isFile) candidateToCommit.delete()
+                if (temporary.isFile) temporary.delete()
             }
-            if (!committedMotion) {
+            if (!committedMotion && stagingMotionVideo.isFile) {
                 stagingMotionVideo.delete()
             }
-            stagingMotionTemp.delete()
+            if (stagingMotionTemp.isFile) {
+                stagingMotionTemp.delete()
+            }
             if (capture != null && capture.exists()) {
                 capture.delete()
             }
@@ -1271,22 +1252,24 @@ class MediaImportController(
         val taken = resolveTakenTime(exif, mediaStoreTakenMs, createdAtMs)
         val exifSummary = buildExifSummary(exif)
         val motionMeta = precomputedMotionMeta ?: if (allowMotionDetection) {
-            MotionPhotoParser.inspectAndExtract(
+            MotionPhotoParser.inspectAndExtractStrict(
                 photoFile = file,
                 precomputedCandidates = precomputedCandidates,
             )
         } else {
             MotionPhotoParser.MotionMediaMetadata(MotionPhotoParser.MEDIA_TYPE_STILL)
         }
-        val validMotionVideoPath = motionMeta.motionVideoPath
-            ?.takeIf { motionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO && File(it).isFile }
-        val resolvedMediaType = if (
-            motionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO && validMotionVideoPath == null
-        ) {
-            MotionPhotoParser.MEDIA_TYPE_STILL
-        } else {
-            motionMeta.mediaType
+        val validMotionVideoPath = motionMeta.motionVideoPath?.takeIf { path ->
+            motionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
+                isAvailableCompanionVideoFile(
+                    primaryPhotoFile = file,
+                    companionFile = File(path),
+                )
         }
+        if (motionMeta.mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO && validMotionVideoPath == null) {
+            return null
+        }
+        val resolvedMediaType = motionMeta.mediaType
         val sha256 = precomputedSha256 ?: try {
             MediaFingerprintMath.computeSha256(file)
         } catch (_: Exception) {
@@ -1781,7 +1764,8 @@ class MediaImportController(
                         }
                     }
                     val hasAnyRecord = (0 until saved.length()).any {
-                        saved.optJSONObject(it)?.has("record") == true
+                        val entry = saved.optJSONObject(it)
+                        entry?.has("record") == true || entry?.optBoolean("skipped") == true
                     }
                     if (hadUnreadableCandidate || (!hasAnyRecord && !json.has("batchId"))) {
                         // Preserve uncertain working journals and staging files instead of treating scan failures as zero-success.
@@ -1794,7 +1778,10 @@ class MediaImportController(
                         for (index in interruptedImportIndices(total, known, isCapture)) {
                             saved.put(JSONObject().put("index", index).put("errorCode", "interrupted"))
                         }
-                        val successes = (0 until saved.length()).count { saved.optJSONObject(it)?.has("record") == true }
+                        val successes = (0 until saved.length()).count {
+                            val entry = saved.optJSONObject(it)
+                            entry?.has("record") == true || entry?.optBoolean("skipped") == true
+                        }
                         val status = when {
                             successes == saved.length() -> "success"
                             successes > 0 -> "partial"
@@ -1865,50 +1852,8 @@ class MediaImportController(
         }?.forEach { it.delete() }
     }
 
-    private fun recoverableEnvelope(journal: JSONObject): Map<String, Any?>? {
-        val items = journal.optJSONArray("items") ?: return null
-        val available = (0 until items.length()).mapNotNull { index ->
-            val item = items.optJSONObject(index) ?: return@mapNotNull null
-            val record = item.optJSONObject("record")
-            if (record == null) {
-                jsonToMap(item)
-            } else if (File(record.optString("path")).isFile) {
-                val mappedItem = jsonToMap(item).toMutableMap()
-                val mappedRecord = (mappedItem["record"] as? Map<*, *>)
-                    ?.entries
-                    ?.associate { (k, v) -> k.toString() to v }
-                    ?.toMutableMap()
-                if (mappedRecord != null) {
-                    val mediaType = mappedRecord["mediaType"] as? String
-                    val motionVideoPath = mappedRecord["motionVideoPath"] as? String
-                    if (mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO &&
-                        (motionVideoPath.isNullOrBlank() || !File(motionVideoPath).isFile)
-                    ) {
-                        mappedRecord["mediaType"] = MotionPhotoParser.MEDIA_TYPE_STILL
-                        mappedRecord.remove("motionVideoPath")
-                        mappedRecord.remove("motionDurationMs")
-                        mappedRecord.remove("hasMotionAudio")
-                        mappedRecord.remove("motionWidth")
-                        mappedRecord.remove("motionHeight")
-                        mappedRecord.remove("motionRotation")
-                    } else if (mediaType.isNullOrBlank()) {
-                        mappedRecord["mediaType"] = MotionPhotoParser.MEDIA_TYPE_STILL
-                    }
-                    mappedItem["record"] = mappedRecord
-                }
-                mappedItem
-            } else {
-                itemError(item.optInt("index"), "missing_file")
-            }
-        }
-        val count = available.count { it.containsKey("record") }
-        if (count == 0) return null
-        return mapOf(
-            "operationId" to journal.optString("operationId"),
-            "status" to if (count == available.size) "success" else "partial",
-            "items" to available,
-        )
-    }
+    private fun recoverableEnvelope(journal: JSONObject): Map<String, Any?>? =
+        evaluateReadyImportJournal(journal).envelope
 
     fun acknowledge(id: String?, result: MethodChannel.Result) {
         submit(result) {
@@ -2591,16 +2536,131 @@ private fun jsonAnyToValue(value: Any?): Any? = when (value) {
     else -> value
 }
 
+internal fun commitStagedFileAtomically(
+    staged: File,
+    target: File,
+    photosDir: File,
+    spaceSafetyMarginBytes: Long = 32L * 1024L * 1024L,
+    usableSpaceProvider: (File) -> Long = { it.usableSpace },
+    renameOp: (String, String) -> Unit = { src, dst -> Os.rename(src, dst) },
+) {
+    if (!staged.isFile || staged.length() <= 0L) {
+        throw java.io.IOException("Staged import file is unavailable")
+    }
+    val expectedSize = staged.length()
+    photosDir.mkdirs()
+    if (target.exists()) {
+        throw java.io.IOException("Import destination already exists")
+    }
+    try {
+        renameOp(staged.absolutePath, target.absolutePath)
+        if (!target.isFile || target.length() != expectedSize) {
+            if (target.isFile) target.delete()
+            throw java.io.IOException("Atomic photo commit size mismatch")
+        }
+        return
+    } catch (directErr: Throwable) {
+        if (target.exists()) {
+            throw directErr
+        }
+    }
+    // 跨分区 EXDEV 回退：在目标目录同级写入 .commit.part + fd.sync 后原子 rename
+    val commitPart = File(photosDir, "${target.name}.commit.part")
+    if (commitPart.exists()) {
+        throw java.io.IOException("Import destination already exists")
+    }
+    var moved = false
+    try {
+        val usable = usableSpaceProvider(photosDir)
+        if (usable < expectedSize + spaceSafetyMarginBytes) {
+            throw MotionPhotoParser.MotionExtractionException(
+                ErrorClassifier.CODE_DISK_FULL,
+                "Insufficient space for atomic photo commit",
+            )
+        }
+        var copiedBytes = 0L
+        BufferedInputStream(FileInputStream(staged), 32 * 1024).use { input ->
+            FileOutputStream(commitPart).use { out ->
+                val buf = ByteArray(32 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    copiedBytes += read.toLong()
+                }
+                out.flush()
+                try {
+                    out.fd.sync()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (copiedBytes != expectedSize || !commitPart.isFile || commitPart.length() != expectedSize) {
+            throw java.io.IOException("Fallback copy produced truncated commit file")
+        }
+        renameOp(commitPart.absolutePath, target.absolutePath)
+        if (!target.isFile || target.length() != expectedSize) {
+            if (target.isFile) target.delete()
+            throw java.io.IOException("Fallback atomic commit size mismatch")
+        }
+        moved = true
+        staged.delete()
+    } finally {
+        if (!moved && commitPart.isFile) {
+            commitPart.delete()
+        }
+    }
+}
+
+internal fun isAvailablePrimaryPhotoFile(
+    file: File,
+    expectedSizeBytes: Long? = null,
+): Boolean {
+    if (!file.isFile) return false
+    val actualSize = file.length()
+    if (actualSize <= 0L) return false
+    if (expectedSizeBytes != null && expectedSizeBytes > 0L && actualSize != expectedSizeBytes) {
+        return false
+    }
+    return true
+}
+
+internal fun isAvailableCompanionVideoFile(
+    primaryPhotoFile: File?,
+    companionFile: File,
+    expectedSizeBytes: Long? = null,
+): Boolean {
+    if (!companionFile.isFile) return false
+    val actualSize = companionFile.length()
+    if (actualSize <= 0L) return false
+    if (expectedSizeBytes != null && expectedSizeBytes > 0L && actualSize != expectedSizeBytes) {
+        return false
+    }
+    if (primaryPhotoFile != null && primaryPhotoFile.isFile) {
+        val embeddedCandidates = MotionPhotoParser.findEmbeddedVideoCandidates(primaryPhotoFile)
+        if (embeddedCandidates.isNotEmpty() && embeddedCandidates.none { it.length == actualSize }) {
+            return false
+        }
+    }
+    if (MotionPhotoParser.startsWithMp4FtypBox(companionFile) &&
+        !MotionPhotoParser.isStructurallyValidMp4File(companionFile)
+    ) {
+        return false
+    }
+    return true
+}
+
 /**
  * Evaluates a `ready` import journal without silently downgrading motion photos
  * or converting newly unavailable originals into confirmable `missing_file` partial batches.
  * Existing explicit item errors (`record == null` with `errorCode`) are preserved, while
- * any committed record whose primary file or motion companion is currently unavailable
- * causes the entire operation batch to be retained as unverified (`envelope == null`).
+ * any committed record whose primary file or declared motion companion is missing, a directory,
+ * zero-length, or deterministically truncated causes the entire operation batch to be retained
+ * as unverified (`envelope == null`).
  */
 internal fun evaluateReadyImportJournal(
     journal: JSONObject,
-    fileExists: (String) -> Boolean = { path -> path.isNotBlank() && File(path).isFile },
+    fileExists: ((String) -> Boolean)? = null,
 ): ReadyJournalEvaluation = evaluateReadyImportJournalMap(
     journalMap = jsonObjectToMap(journal),
     fileExists = fileExists,
@@ -2608,7 +2668,7 @@ internal fun evaluateReadyImportJournal(
 
 internal fun evaluateReadyImportJournalMap(
     journalMap: Map<String, Any?>,
-    fileExists: (String) -> Boolean = { path -> path.isNotBlank() && File(path).isFile },
+    fileExists: ((String) -> Boolean)? = null,
 ): ReadyJournalEvaluation {
     val operationId = (journalMap["operationId"] as? String)?.trim().orEmpty()
     val rawItems = journalMap["items"] as? List<*>
@@ -2643,15 +2703,37 @@ internal fun evaluateReadyImportJournalMap(
             ?: return ReadyJournalEvaluation(envelope = null, hasUnavailableMedia = false, isMalformed = true)
 
         val primaryPath = (recordMap["path"] as? String)?.trim().orEmpty()
-        if (primaryPath.isEmpty() || !fileExists(primaryPath)) {
+        val expectedPrimaryBytes = (recordMap["fileSizeBytes"] as? Number)?.toLong()?.takeIf { it > 0L }
+        val primaryFile = if (primaryPath.isNotEmpty()) File(primaryPath) else null
+        val primaryValid = primaryPath.isNotEmpty() && if (fileExists != null) {
+            fileExists(primaryPath)
+        } else {
+            primaryFile != null && isAvailablePrimaryPhotoFile(primaryFile, expectedPrimaryBytes)
+        }
+        if (!primaryValid) {
             hasUnavailableMedia = true
             continue
         }
         val mediaType = (recordMap["mediaType"] as? String)?.trim()
         val motionVideoPath = (recordMap["motionVideoPath"] as? String)?.trim()
-        if (mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO) {
-            if (motionVideoPath.isNullOrEmpty() || !fileExists(motionVideoPath)) {
-                // Do not silently downgrade live photos to still or discard the journal.
+        val expectedMotionBytes = (
+            (recordMap["motionVideoSizeBytes"] as? Number)
+                ?: (recordMap["motionFileSizeBytes"] as? Number)
+            )?.toLong()?.takeIf { it > 0L }
+        val declaresMotionCompanion =
+            mediaType == MotionPhotoParser.MEDIA_TYPE_MOTION_PHOTO || !motionVideoPath.isNullOrEmpty()
+        if (declaresMotionCompanion) {
+            val companionValid = !motionVideoPath.isNullOrEmpty() && if (fileExists != null) {
+                fileExists(motionVideoPath)
+            } else {
+                isAvailableCompanionVideoFile(
+                    primaryPhotoFile = primaryFile,
+                    companionFile = File(motionVideoPath),
+                    expectedSizeBytes = expectedMotionBytes,
+                )
+            }
+            if (!companionValid) {
+                // Do not silently downgrade live photos to still or mark incomplete pairs complete.
                 hasUnavailableMedia = true
                 continue
             }
