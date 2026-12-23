@@ -236,6 +236,14 @@ class DetentPinchMath {
     return limit * (1.0 - math.exp(-overshoot / limit));
   }
 
+  /// `rubberBand` 的解析逆映射，供边界回弹接管与越界 3→2 重锚还原线性基底，
+  /// 避免首次微移时再次经过橡胶阻尼造成反向跳动。
+  static double invRubberBand(double damped, {double limit = rubberBandLimit}) {
+    if (damped <= 0.0 || limit <= 0.0) return 0.0;
+    final double ratio = (damped / limit).clamp(0.0, 0.9999);
+    return -limit * math.log(1.0 - ratio);
+  }
+
   /// 将双指实时距离映射为连续刻度坐标 `z`（含按屏幕尺度归一化的像素位移加权与两端橡胶阻尼）。
   ///
   /// - 默认（`directTracking: false`）保持原有时间线映射，确保首页与其他调用方行为 100% 不变；
@@ -612,6 +620,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   // 结算弹簧快照与版本令牌
   int _settleToken = 0;
   int _settleTargetIndex = 0;
+  bool _settleNormalizedOnly = false;
   Alignment _settleStartFocal = Alignment.center;
   Offset _settleStartTranslation = Offset.zero;
   double _settleStartContinuous = 0.0;
@@ -902,6 +911,17 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     return 0.5 * maxAbs * math.log((1.0 + u) / (1.0 - u));
   }
 
+  double _unclampedAnchorIndex(double continuousIndex) {
+    if (continuousIndex < 0.0) {
+      return -DetentPinchMath.invRubberBand(-continuousIndex);
+    }
+    if (continuousIndex > _maxIndex) {
+      return _maxIndex +
+          DetentPinchMath.invRubberBand(continuousIndex - _maxIndex);
+    }
+    return continuousIndex;
+  }
+
   void _resetVelocitySamples(int timeUs, double z) {
     _velocitySamples
       ..clear()
@@ -1074,6 +1094,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     _activePointers.clear();
     _pinchAnchorOffset = Offset.zero;
     _pinchBaseTranslation = Offset.zero;
+    _settleNormalizedOnly = false;
     _settleToken++;
     _signalSettleTimer?.cancel();
     _signalSettleTimer = null;
@@ -1105,6 +1126,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     _activePointers.clear();
     _pinchAnchorOffset = Offset.zero;
     _pinchBaseTranslation = Offset.zero;
+    _settleNormalizedOnly = false;
     _settleToken++;
     _signalSettleTimer?.cancel();
     _signalSettleTimer = null;
@@ -1150,6 +1172,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       _signalSettleTimer = null;
       // 若正在弹簧回位半途，立即递增令牌打断并无缝续接当前位移与进度！
       _settleToken++;
+      _settleNormalizedOnly = false;
       if (_settleCtrl.isAnimating) {
         _settleCtrl.stop();
       }
@@ -1164,9 +1187,12 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       widget.onPinchStart?.call(center);
       _pinchStartDistance = math.max(DetentPinchMath.minAnchorDistance, dist);
       _pinchStartCenter = center;
-      _anchorContinuousIndex = resumingFromSettle
+      final double initialContinuousIndex = resumingFromSettle
           ? prev.continuousIndex
           : safeCommitted.toDouble();
+      _anchorContinuousIndex = resumingFromSettle && _isAlbumGridMode
+          ? _unclampedAnchorIndex(initialContinuousIndex)
+          : initialContinuousIndex;
       Alignment focalAlign = _focalAlignmentFor(center);
       final List<PinchZoomDetent<T>> activeDetents =
           List<PinchZoomDetent<T>>.unmodifiable(widget.detents);
@@ -1175,7 +1201,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
           : _visualScale(
               detents: activeDetents,
               committedIndex: safeCommitted,
-              continuousIndex: _anchorContinuousIndex,
+              continuousIndex: initialContinuousIndex,
             );
       Offset initialDisplayTranslation = Offset.zero;
       if (resumingFromSettle && !reduceMotion) {
@@ -1221,7 +1247,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       _pinchAnchorFocal = focalAlign;
       _resetVelocitySamples(
         event.timeStamp.inMicroseconds,
-        _anchorContinuousIndex,
+        initialContinuousIndex,
       );
       _lastSnapDirection = 0;
       _preTensionPositiveArmed = true;
@@ -1239,12 +1265,12 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
           committedIndex: safeCommitted,
           isPinching: true,
           isSettling: false,
-          continuousIndex: _anchorContinuousIndex,
+          continuousIndex: initialContinuousIndex,
           focalAlignment: focalAlign,
           focalTranslation: initialDisplayTranslation,
           visualScale: initialScale,
           boundaryTension: DetentPinchMath.computeBoundaryTension(
-            continuousIndex: _anchorContinuousIndex,
+            continuousIndex: initialContinuousIndex,
             maxIndex: _maxIndex,
           ),
         ),
@@ -1289,6 +1315,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }) {
     _signalSettleTimer?.cancel();
     _settleToken++;
+    _settleNormalizedOnly = false;
     _pinchAnchorOffset = Offset.zero;
     _pinchBaseTranslation = Offset.zero;
     if (_settleCtrl.isAnimating) {
@@ -1588,7 +1615,9 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
         _pinchBaseTranslation = current.focalTranslation;
       }
       _pinchAnchorFocal = current.focalAlignment;
-      _anchorContinuousIndex = current.continuousIndex;
+      _anchorContinuousIndex = _isAlbumGridMode
+          ? _unclampedAnchorIndex(current.continuousIndex)
+          : current.continuousIndex;
       _resetVelocitySamples(
         timeStampUs ?? _lastMoveTimeUs,
         current.continuousIndex,
@@ -1710,12 +1739,25 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     final SpringDescription spring = _isAlbumGridMode
         ? (isBoundaryRebound ? _albumBoundarySpring : _albumSettleSpring)
         : _settleSpring;
-    final simulation = SpringSimulation(
-      spring,
-      current.continuousIndex,
-      targetIdx.toDouble(),
-      releaseVelocity,
-    );
+    final double settleSpan = (targetIdx.toDouble() - current.continuousIndex)
+        .abs();
+    final bool useNormalizedSettle =
+        _isAlbumGridMode &&
+        settleSpan < 0.04 &&
+        current.focalTranslation.distance >= 0.5;
+    _settleNormalizedOnly = useNormalizedSettle;
+    final SpringSimulation simulation;
+    if (useNormalizedSettle) {
+      _settleCtrl.value = 0.0;
+      simulation = SpringSimulation(spring, 0.0, 1.0, 0.0);
+    } else {
+      simulation = SpringSimulation(
+        spring,
+        current.continuousIndex,
+        targetIdx.toDouble(),
+        releaseVelocity,
+      );
+    }
     final int token = ++_settleToken;
     unawaited(
       _settleCtrl.animateWith(simulation).whenComplete(() {
@@ -1744,12 +1786,19 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     if (!current.isSettling) return;
 
     final int safeTarget = _settleTargetIndex.clamp(0, _maxIndex);
-    final double z = _settleCtrl.value;
-    final double totalDist = (_settleStartContinuous - safeTarget).abs();
-    final double remaining = (z - safeTarget).abs();
-    final double t = totalDist < 0.001
-        ? 1.0
-        : (1.0 - (remaining / totalDist)).clamp(0.0, 1.0);
+    final double z;
+    final double t;
+    if (_settleNormalizedOnly) {
+      t = _settleCtrl.value.clamp(0.0, 1.0);
+      z = _settleStartContinuous + (safeTarget - _settleStartContinuous) * t;
+    } else {
+      z = _settleCtrl.value;
+      final double totalDist = (_settleStartContinuous - safeTarget).abs();
+      final double remaining = (z - safeTarget).abs();
+      t = totalDist < 0.001
+          ? 1.0
+          : (1.0 - (remaining / totalDist)).clamp(0.0, 1.0);
+    }
 
     final double scale = _visualScale(
       detents: widget.detents,

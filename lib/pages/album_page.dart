@@ -139,6 +139,21 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     return idx >= 0 ? idx : 0;
   }
 
+  _RenderTileTravel? _findActiveTileTravel(RenderBox box) {
+    RenderObject? node = box.parent;
+    while (node is RenderBox) {
+      if (node is _RenderTileTravel) {
+        final Offset frac = node.currentFraction();
+        if (node.isFrozen || frac.distanceSquared > 1e-8) {
+          return node;
+        }
+        return null;
+      }
+      node = node.parent;
+    }
+    return null;
+  }
+
   void _captureFocus(
     Offset center,
     int columns,
@@ -149,50 +164,19 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     final previous = _focus;
     _focus = null;
     final int detentIndex = _detentIndexForColumns(detents, columns);
-    if (previous != null && _rowSettle.isAnimating) {
-      final box = _itemKeys[previous.id]?.currentContext?.findRenderObject();
-      if (box is RenderBox &&
-          box.attached &&
-          box.hasSize &&
-          !box.size.isEmpty &&
-          _scrollController.positions.length == 1) {
-        final Offset localPoint = box.globalToLocal(center);
-        if (box.size.contains(localPoint)) {
-          // 半归位期间重新捏住同一张照片：根据第二次落点与当前绘制坐标重算图内比例，
-          // 原地重锚已有焦点实例且不修改 _rowSettle.value，保证落指与反向换列均零跳变。
-          final double remainingDx = previous.currentShift(
-            _pinchProgressListenable?.value,
-            _rowSettle.value,
-          );
-          final Offset nextFraction = Offset(
-            (localPoint.dx / box.size.width).clamp(0.0, 1.0),
-            (localPoint.dy / box.size.height).clamp(0.0, 1.0),
-          );
-          _rowSettle.stop();
-          previous.reanchorInPlace(
-            nextColumns: columns,
-            nextDetentIndex: detentIndex,
-            nextScroll: _scrollController.offset,
-            remainingDx: remainingDx,
-            nextFraction: nextFraction,
-            nextWidth: box.size.width,
-          );
-          _focus = previous;
-          return;
-        }
-      }
+    if (_scrollController.positions.length != 1) {
+      if (!_rowSettle.isAnimating) _rowSettle.value = 0;
+      return;
     }
-    // 换捏另一张照片时，若旧焦点行仍在平滑归位，保持其继续平滑收尾而非突兀归零，
-    // 仅在真正发生下一次跨档重建时才重置 _rowSettle。
-    if (!_rowSettle.isAnimating) {
-      _rowSettle.value = 0;
-    }
-    if (_scrollController.positions.length != 1) return;
     final stage = _scrollableStageKey.currentContext?.findRenderObject();
-    if (stage is! RenderBox || !stage.hasSize) return;
+    if (stage is! RenderBox || !stage.hasSize) {
+      if (!_rowSettle.isAnimating) _rowSettle.value = 0;
+      return;
+    }
     final bounds = stage.localToGlobal(Offset.zero) & stage.size;
     var best = double.infinity;
     GridDragSelectItem? nearestItem;
+    RenderBox? nearestBox;
     Offset fraction = Offset.zero;
     double width = 0;
     for (final entry in _itemKeys.entries) {
@@ -220,12 +204,22 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       if (item == null) continue;
       final point = box.globalToLocal(nearest);
       nearestItem = item;
+      nearestBox = box;
       width = box.size.width;
-      fraction = Offset(point.dx / width, point.dy / box.size.height);
+      fraction = Offset(
+        (point.dx / width).clamp(0.0, 1.0),
+        (point.dy / box.size.height).clamp(0.0, 1.0),
+      );
       best = distance;
       if (best == 0) break;
     }
-    if (nearestItem == null) return;
+    if (nearestItem == null || nearestBox == null) {
+      if (!_rowSettle.isAnimating) _rowSettle.value = 0;
+      return;
+    }
+    final _RenderTileTravel? activeTravel = _findActiveTileTravel(nearestBox);
+    final Offset frozenTravelOffset =
+        activeTravel?.freezeAtCurrentPixelOffset() ?? Offset.zero;
     final preceding = <int>[];
     var local = nearestItem.index;
     var groupLength = _cachedDisplayPhotos.length;
@@ -237,7 +231,51 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       local -= chapter.photos.length;
       preceding.add(chapter.photos.length);
     }
-    _focus = _GridFocus(
+    if (previous != null &&
+        _rowSettle.isAnimating &&
+        (previous.id == nearestItem.itemKey ||
+            previous.sameRowAs(
+              candidateLocalIndex: local,
+              candidatePrecedingCounts: preceding,
+              candidateColumns: columns,
+            ))) {
+      // 半归位期间重新捏住同一张照片任意位置，或同一物理行的相邻照片：
+      // 保留该行当前水平补偿并冻结飞行中的 _TileTravel，按第二次真实落点重算图内比例并原地重锚，
+      // 停止 _rowSettle 但不修改 _rowSettle.value，确保落指静止及反向换列均零跳变。
+      final double remainingDx = previous.currentShift(
+        _pinchProgressListenable?.value,
+        _rowSettle.value,
+      );
+      _rowSettle.stop();
+      previous.reanchorInPlace(
+        nextId: nearestItem.itemKey,
+        nextIndex: nearestItem.index,
+        nextLocalIndex: local,
+        nextGroupLength: groupLength,
+        nextPrecedingCounts: preceding,
+        nextColumns: columns,
+        nextDetentIndex: detentIndex,
+        nextScroll: _scrollController.offset,
+        remainingDx: remainingDx,
+        nextFraction: fraction,
+        nextWidth: width,
+        nextFrozenTravel: activeTravel,
+        nextFrozenTravelOffset: frozenTravelOffset,
+      );
+      _focus = previous;
+      return;
+    }
+    if (previous != null &&
+        !_rowSettle.isAnimating &&
+        !identical(previous.frozenTravel, activeTravel)) {
+      previous.clearFrozenTravel();
+    }
+    // 换捏不同行照片时，若旧焦点行仍在平滑归位，保持其继续平滑收尾而非突兀归零，
+    // 仅在真正发生下一次跨档重建时才重置 _rowSettle。
+    if (!_rowSettle.isAnimating) {
+      _rowSettle.value = 0;
+    }
+    final nextFocus = _GridFocus(
       nearestItem.itemKey,
       nearestItem.index,
       local,
@@ -248,7 +286,17 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       columns,
       _scrollController.offset,
       initialDetentIndex: detentIndex,
+      frozenTravel: activeTravel,
+      frozenTravelId: activeTravel != null ? nearestItem.itemKey : null,
+      frozenTravelOffset: frozenTravelOffset,
     );
+    if (activeTravel != null) {
+      final Offset? keptOrigin = previous?.origins[nearestItem.itemKey];
+      if (keptOrigin != null) {
+        nextFocus.origins[nearestItem.itemKey] = keptOrigin;
+      }
+    }
+    _focus = nextFocus;
   }
 
   void _alignFocus(int columns, List<PinchZoomDetent<int>> detents) {
@@ -264,8 +312,14 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     }
     final position = _scrollController.position as _AlbumPosition;
     position.pinchTarget =
-        focus.scroll + focus.y(columns) - focus.y(focus.columns);
-    if (AppMotion.reduceMotionOf(context)) return;
+        focus.scroll +
+        focus.y(columns) -
+        focus.y(focus.columns) -
+        focus.initialTravelY;
+    if (AppMotion.reduceMotionOf(context)) {
+      focus.clearFrozenTravel();
+      return;
+    }
     final stage = _scrollableStageKey.currentContext?.findRenderObject();
     if (stage is! RenderBox || !stage.hasSize) return;
     final bounds = stage.localToGlobal(Offset.zero) & stage.size;
@@ -523,6 +577,8 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     _chapterDetectThrottleTimer = null;
     _programmaticChapterJumpUnlockTimer?.cancel();
     _programmaticChapterJumpUnlockTimer = null;
+    _focus?.clearFrozenTravel();
+    _focus = null;
     _reflow.dispose();
     _rowSettle.dispose();
     _scrollController
@@ -3477,7 +3533,10 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
                   _rowSettle.value,
                 );
             if (!needsSettle) {
-              _rowSettle.value = 0;
+              released.clearFrozenTravel();
+              if (!_rowSettle.isAnimating) {
+                _rowSettle.value = 0;
+              }
               if (_reflow.isAnimating) {
                 void onReflowDone(AnimationStatus status) {
                   if (status == AnimationStatus.completed ||
@@ -3497,11 +3556,13 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
               return;
             }
             _rowSettle.value = 1;
+            released.releaseFrozenTravel(_rowSettle);
             unawaited(
               _rowSettle.reverse().then<void>((_) {
                 if (mounted &&
                     token == _rowSettleToken &&
                     identical(_focus, released)) {
+                  released.clearFrozenTravel();
                   _focus = null;
                 }
               }, onError: (_) {}),
@@ -4828,13 +4889,14 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         return item;
       }
       final origin = focus.origins[photo.id];
+      final bool keepFrozenTravel = focus.frozenTravelId == photo.id;
       return focus.positionTile(
         globalIndex,
         effectiveGridCols,
         _rowSettle,
         progressListenable,
         rowMotion,
-        origin == null || _reflow.isCompleted
+        origin == null || (_reflow.isCompleted && !keepFrozenTravel)
             ? item
             : _TileTravel(origin: origin, animation: _reflow, child: item),
       );

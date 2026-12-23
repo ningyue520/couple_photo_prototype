@@ -60,18 +60,25 @@ class _GridFocus {
     this.scroll, {
     required int initialDetentIndex,
     double initialShift = 0.0,
+    _RenderTileTravel? frozenTravel,
+    String? frozenTravelId,
+    Offset frozenTravelOffset = Offset.zero,
   }) : activeColumns = columns,
        activeDetentIndex = initialDetentIndex,
        activeShift = initialShift,
        entryContinuousIndex = initialDetentIndex.toDouble(),
-       entryDirection = 0;
+       entryDirection = 0,
+       frozenTravel = frozenTravel,
+       frozenTravelId = frozenTravel != null ? frozenTravelId : null,
+       frozenTravelX = frozenTravel != null ? frozenTravelOffset.dx : 0.0,
+       initialTravelY = frozenTravel != null ? frozenTravelOffset.dy : 0.0;
 
   final origins = <String, Offset>{};
-  final String id;
-  final int index;
-  final int localIndex;
-  final int groupLength;
-  final List<int> precedingCounts;
+  String id;
+  int index;
+  int localIndex;
+  int groupLength;
+  List<int> precedingCounts;
   Offset fraction;
   double width;
   int columns;
@@ -84,6 +91,26 @@ class _GridFocus {
   int entryDirection;
   double releaseStartShift = 0.0;
   bool isSettlingRelease = false;
+  _RenderTileTravel? frozenTravel;
+  String? frozenTravelId;
+  double frozenTravelX;
+  double initialTravelY;
+
+  bool get hasFrozenTravel =>
+      frozenTravel != null &&
+      frozenTravel!.isFrozen &&
+      (frozenTravelX.abs() >= 0.25 || initialTravelY.abs() >= 0.25);
+
+  void releaseFrozenTravel(Animation<double> releaseAnim) {
+    frozenTravel?.releaseWith(releaseAnim);
+  }
+
+  void clearFrozenTravel() {
+    frozenTravel?.clearFreeze();
+    frozenTravel = null;
+    frozenTravelId = null;
+    frozenTravelX = 0.0;
+  }
 
   static const gap = _AlbumPageState._gridSpacing;
   static const aspect = 0.92;
@@ -166,7 +193,8 @@ class _GridFocus {
     required double settleValue,
   }) {
     final double currentActualX =
-        x(activeColumns) + currentShift(progress, settleValue);
+        x(activeColumns) + currentShift(progress, settleValue) + frozenTravelX;
+    clearFrozenTravel();
     final int prevIndex = activeDetentIndex;
     final int dir = (nextDetentIndex - prevIndex).sign;
     activeColumns = nextColumns;
@@ -189,19 +217,50 @@ class _GridFocus {
     final double remaining = currentShift(progress, settleValue);
     releaseStartShift = remaining;
     isSettlingRelease = true;
-    return remaining.abs() >= 0.25;
+    return remaining.abs() >= 0.25 || hasFrozenTravel;
   }
 
-  /// 在原地重锚已有焦点实例：根据第二次落点及当前绘制坐标同步更新图内比例，
+  bool sameRowAs({
+    required int candidateLocalIndex,
+    required List<int> candidatePrecedingCounts,
+    required int candidateColumns,
+  }) {
+    if (activeColumns != candidateColumns) return false;
+    if (precedingCounts.length != candidatePrecedingCounts.length) return false;
+    for (var i = 0; i < precedingCounts.length; i++) {
+      if (precedingCounts[i] != candidatePrecedingCounts[i]) return false;
+    }
+    return (localIndex ~/ activeColumns) ==
+        (candidateLocalIndex ~/ candidateColumns);
+  }
+
+  /// 在原地重锚已有焦点实例（支持同一照片任意新落点及同一物理行的相邻照片）：
+  /// 根据第二次落点及当前绘制坐标同步更新照片标识与图内比例，
   /// 无需 setState 重建或重置 _rowSettle.value，保证落指及反向换列均 < 1px 跳变。
   void reanchorInPlace({
+    required String nextId,
+    required int nextIndex,
+    required int nextLocalIndex,
+    required int nextGroupLength,
+    required List<int> nextPrecedingCounts,
     required int nextColumns,
     required int nextDetentIndex,
     required double nextScroll,
     required double remainingDx,
     required Offset nextFraction,
     double? nextWidth,
+    _RenderTileTravel? nextFrozenTravel,
+    Offset nextFrozenTravelOffset = Offset.zero,
   }) {
+    if (frozenTravel != null && !identical(frozenTravel, nextFrozenTravel)) {
+      frozenTravel!.clearFreeze();
+    }
+    final Offset? keptOrigin = nextFrozenTravel != null ? origins[nextId] : null;
+    id = nextId;
+    index = nextIndex;
+    localIndex = nextLocalIndex;
+    groupLength = nextGroupLength;
+    precedingCounts = nextPrecedingCounts;
     fraction = nextFraction;
     width = nextWidth ?? tileWidth(nextColumns);
     columns = nextColumns;
@@ -213,7 +272,14 @@ class _GridFocus {
     entryDirection = 0;
     isSettlingRelease = false;
     releaseStartShift = 0.0;
+    frozenTravel = nextFrozenTravel;
+    frozenTravelId = nextFrozenTravel != null ? nextId : null;
+    frozenTravelX = nextFrozenTravel != null ? nextFrozenTravelOffset.dx : 0.0;
+    initialTravelY = nextFrozenTravel != null ? nextFrozenTravelOffset.dy : 0.0;
     origins.clear();
+    if (keptOrigin != null) {
+      origins[nextId] = keptOrigin;
+    }
   }
 
   Widget positionTile(
@@ -274,6 +340,11 @@ class _RenderTileTravel extends RenderFractionalTranslation {
   Offset _origin;
   Animation<double> _animation;
   Offset? _start;
+  bool _frozen = false;
+  Offset _frozenFraction = Offset.zero;
+  Animation<double>? _releaseAnimation;
+
+  bool get isFrozen => _frozen;
 
   void update(Offset origin, Animation<double> animation) {
     if (_animation != animation) {
@@ -281,7 +352,10 @@ class _RenderTileTravel extends RenderFractionalTranslation {
       _animation = animation;
       if (attached) _animation.addListener(markNeedsPaint);
     }
-    if (_origin != origin || _animation.value == 0) _start = null;
+    if (_origin != origin || (_animation.value == 0 && !_frozen)) {
+      clearFreeze();
+      _start = null;
+    }
     _origin = origin;
     markNeedsPaint();
   }
@@ -290,16 +364,66 @@ class _RenderTileTravel extends RenderFractionalTranslation {
   void attach(PipelineOwner owner) {
     super.attach(owner);
     _animation.addListener(markNeedsPaint);
+    _releaseAnimation?.addListener(markNeedsPaint);
   }
 
   @override
   void detach() {
     _animation.removeListener(markNeedsPaint);
+    _releaseAnimation?.removeListener(markNeedsPaint);
     super.detach();
   }
 
   double get _remaining =>
       1 - Curves.easeOutCubic.transform(_animation.value);
+
+  Offset currentFraction() {
+    if (_frozen) {
+      if (_releaseAnimation != null) {
+        return _frozenFraction *
+            Curves.easeOutCubic.transform(_releaseAnimation!.value);
+      }
+      return _frozenFraction;
+    }
+    if (_start == null && _remaining > 0 && !size.isEmpty) {
+      final delta = globalToLocal(_origin) - size.center(Offset.zero);
+      _start = Offset(delta.dx / size.width, delta.dy / size.height);
+    }
+    return (_start ?? Offset.zero) * _remaining;
+  }
+
+  Offset freezeAtCurrentPixelOffset() {
+    if (!attached || size.isEmpty) return Offset.zero;
+    final Offset frac = currentFraction();
+    _releaseAnimation?.removeListener(markNeedsPaint);
+    _releaseAnimation = null;
+    _frozen = true;
+    _frozenFraction = frac;
+    _painted = frac;
+    markNeedsPaint();
+    return Offset(frac.dx * size.width, frac.dy * size.height);
+  }
+
+  void releaseWith(Animation<double> releaseAnim) {
+    if (!_frozen || !attached) return;
+    _frozenFraction = currentFraction();
+    if (_releaseAnimation != releaseAnim) {
+      _releaseAnimation?.removeListener(markNeedsPaint);
+      _releaseAnimation = releaseAnim;
+      _releaseAnimation!.addListener(markNeedsPaint);
+    }
+    markNeedsPaint();
+  }
+
+  void clearFreeze() {
+    if (attached) {
+      _releaseAnimation?.removeListener(markNeedsPaint);
+    }
+    _releaseAnimation = null;
+    _frozen = false;
+    _frozenFraction = Offset.zero;
+    if (attached) markNeedsPaint();
+  }
 
   @override
   Offset get translation => _painted;
@@ -308,11 +432,7 @@ class _RenderTileTravel extends RenderFractionalTranslation {
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    if (_start == null && _remaining > 0 && !size.isEmpty) {
-      final delta = globalToLocal(_origin) - size.center(Offset.zero);
-      _start = Offset(delta.dx / size.width, delta.dy / size.height);
-    }
-    _painted = (_start ?? Offset.zero) * _remaining;
+    _painted = currentFraction();
     super.paint(context, offset);
   }
 }

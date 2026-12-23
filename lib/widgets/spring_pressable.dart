@@ -50,6 +50,7 @@ class _SpringPressableState extends State<SpringPressable>
   AnimationController? _opticalController;
   Offset? _tapPosition;
   bool _isPressed = false;
+  bool _deactivated = false;
 
   double get _targetPressedScale =>
       widget.pressedScale ??
@@ -92,6 +93,18 @@ class _SpringPressableState extends State<SpringPressable>
   }
 
   @override
+  void activate() {
+    super.activate();
+    _deactivated = false;
+  }
+
+  @override
+  void deactivate() {
+    _deactivated = true;
+    super.deactivate();
+  }
+
+  @override
   void dispose() {
     _scaleController?.dispose();
     _opticalController
@@ -101,6 +114,7 @@ class _SpringPressableState extends State<SpringPressable>
   }
 
   void _releaseSpring() {
+    if (!mounted || _deactivated) return;
     final scaleCtrl = _scaleController;
     if (scaleCtrl == null) return;
     if (AppMotion.reduceMotionOf(context)) {
@@ -153,6 +167,10 @@ class _SpringPressableState extends State<SpringPressable>
   }
 
   void _onTapCancel() {
+    if (!mounted || _deactivated) {
+      _isPressed = false;
+      return;
+    }
     if (_isPressed) {
       setState(() => _isPressed = false);
     }
