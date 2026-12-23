@@ -203,6 +203,68 @@ double _maxRetainedNeighborJump(
   return maxJump;
 }
 
+Future<void> _pumpFrames(WidgetTester tester, int ms, {int stepMs = 16}) async {
+  while (ms > 0) {
+    final dt = math.min(ms, stepMs);
+    await tester.pump(Duration(milliseconds: dt));
+    ms -= dt;
+  }
+}
+
+Future<({String topFocus, String secondId, String siblingId})>
+_enterIndependentReturn(
+  WidgetTester tester, {
+  required int holdMs,
+  int releaseWaitMs = 60,
+  int firstWaitMs = 50,
+  int basePtr = 100,
+}) async {
+  final topFocus = _pickCenterCardId(tester, modulo: 3, remainder: 1);
+  final topIdx = int.parse(topFocus.substring(1));
+  final secondIdx = topIdx + 4;
+  final secondId = 'p$secondIdx';
+  final siblingId = 'p${secondIdx.isEven ? secondIdx + 1 : secondIdx - 1}';
+  final c = _cardRect(tester, topFocus).center;
+  final d2 = _solveDistance(targetZ: 0.20, anchorIndex: 1.0);
+
+  final a = await tester.startGesture(
+    c - const Offset(90, 0),
+    pointer: basePtr,
+  );
+  final b = await tester.startGesture(
+    c + const Offset(90, 0),
+    pointer: basePtr + 1,
+  );
+  await tester.pump();
+  await a.moveTo(c - Offset(d2 / 2, 0));
+  await b.moveTo(c + Offset(d2 / 2, 0));
+  await tester.pump(const Duration(milliseconds: 16));
+  expect(_gridColumns(tester), 2);
+  await a.up();
+  await b.up();
+  await tester.pump();
+  await _pumpFrames(tester, firstWaitMs);
+
+  final grab = _cardRect(tester, secondId).center + const Offset(20, -30);
+  final x = await tester.startGesture(
+    grab - const Offset(70, 0),
+    pointer: basePtr + 2,
+  );
+  final y = await tester.startGesture(
+    grab + const Offset(70, 0),
+    pointer: basePtr + 3,
+  );
+  await tester.pump();
+  await _pumpFrames(tester, holdMs);
+  await x.up();
+  await y.up();
+  await tester.pump();
+  if (releaseWaitMs > 0) {
+    await _pumpFrames(tester, releaseWaitMs);
+  }
+  return (topFocus: topFocus, secondId: secondId, siblingId: siblingId);
+}
+
 void main() {
   group('1. Different re-grab delays (0ms..post-settle)', () {
     testWidgets(
@@ -1190,6 +1252,182 @@ void main() {
     );
   });
 
+
+  testWidgets(
+    'G2: releasing a second different-row grab (p51) while _reflow and old row _rowSettle are active must not stop and snap the old focal row (p49)',
+    (tester) async {
+      await _pumpAlbumGrid(tester);
+      final topFocus = _pickCenterCardId(tester, modulo: 3, remainder: 1);
+      final topIdx = int.parse(topFocus.substring(1));
+      final pA = 'p${topIdx + 4}';
+      final pB = 'p${topIdx + 2}';
+      final c = _cardRect(tester, topFocus).center;
+      final d2 = _solveDistance(targetZ: 0.20, anchorIndex: 1.0);
+
+      // t=0: 3->2 on p49, release -> _rowSettle (220ms) & _reflow (200ms) both running
+      final a = await tester.startGesture(
+        c - const Offset(90, 0),
+        pointer: 200,
+      );
+      final b = await tester.startGesture(
+        c + const Offset(90, 0),
+        pointer: 201,
+      );
+      await tester.pump();
+      await a.moveTo(c - Offset(d2 / 2, 0));
+      await b.moveTo(c + Offset(d2 / 2, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(_gridColumns(tester), 2);
+      await a.up();
+      await b.up();
+      await tester.pump();
+      await _pumpFrames(tester, 32);
+
+      // S1 (t=32ms): grab p53 center, hold 48ms, release at t=80ms
+      final cA = _cardRect(tester, pA).center;
+      final x1 = await tester.startGesture(
+        cA - const Offset(0, 45),
+        pointer: 202,
+      );
+      final x2 = await tester.startGesture(
+        cA + const Offset(0, 45),
+        pointer: 203,
+      );
+      await tester.pump();
+      await _pumpFrames(tester, 48);
+      await x1.up();
+      await x2.up();
+      await tester.pump();
+      await _pumpFrames(tester, 16);
+
+      // S2 (t=96ms): grab p51 center, hold 48ms, release at t=144ms
+      final cB = _cardRect(tester, pB).center;
+      final g1 = await tester.startGesture(
+        cB - const Offset(0, 45),
+        pointer: 210,
+      );
+      final g2 = await tester.startGesture(
+        cB + const Offset(0, 45),
+        pointer: 211,
+      );
+      await tester.pump();
+      await _pumpFrames(tester, 48);
+      final oldBeforeRelease = _cardRect(tester, topFocus);
+      await g1.up();
+      await g2.up();
+      await tester.pump();
+      final oldAfterRelease = _cardRect(tester, topFocus);
+      final jump = (oldAfterRelease.center - oldBeforeRelease.center).distance;
+      await tester.pumpAndSettle();
+      expect(jump, lessThan(1.0));
+    },
+  );
+
+  testWidgets(
+    'G3: grabbing back the still-settling old focal row after briefly releasing another row must freeze it and cross back < 1px',
+    (tester) async {
+      await _pumpAlbumGrid(tester);
+      // t=0: 3->2 on p49 -> release
+      // t=50ms: grab p53, hold 40ms, release at t=90ms (old row p49 still settling)
+      // t=110ms: grab old focal photo p49 -> hold stationary 80ms -> cross back 2->3
+      final ids = await _enterIndependentReturn(
+        tester,
+        firstWaitMs: 50,
+        holdMs: 40,
+        releaseWaitMs: 20,
+        basePtr: 300,
+      );
+      final topBefore = _cardRect(tester, ids.topFocus);
+      final grab = topBefore.center + const Offset(10, -20);
+      final g1 = await tester.startGesture(
+        grab - const Offset(0, 60),
+        pointer: 310,
+      );
+      final g2 = await tester.startGesture(
+        grab + const Offset(0, 60),
+        pointer: 311,
+      );
+      await tester.pump();
+      final atContact = _cardRect(tester, ids.topFocus);
+      await _pumpFrames(tester, 80);
+      final afterHold = _cardRect(tester, ids.topFocus);
+      final holdDrift = (afterHold.center - atContact.center).distance;
+
+      final fx = (grab.dx - afterHold.left) / afterHold.width;
+      final fy = (grab.dy - afterHold.top) / afterHold.height;
+      var dist = 120.0;
+      var jumpX = -1.0;
+      var jumpY = -1.0;
+      for (var step = 0; step < 650; step++) {
+        final prevCols = _gridColumns(tester);
+        final bTop = _cardRect(tester, ids.topFocus);
+        dist = dist > 96.0 ? dist - 1.5 : dist - 0.05;
+        if (dist < 40.0) break;
+        await g1.moveTo(grab - Offset(0, dist / 2));
+        await g2.moveTo(grab + Offset(0, dist / 2));
+        await tester.pump(const Duration(milliseconds: 16));
+        if (_gridColumns(tester) != prevCols) {
+          final aTop = _cardRect(tester, ids.topFocus);
+          jumpX =
+              ((aTop.left + fx * aTop.width) - (bTop.left + fx * bTop.width))
+                  .abs();
+          jumpY =
+              ((aTop.top + fy * aTop.height) - (bTop.top + fy * bTop.height))
+                  .abs();
+          break;
+        }
+      }
+      await g1.up();
+      await g2.up();
+      await tester.pumpAndSettle();
+      expect(holdDrift, lessThan(1.0));
+      expect(jumpX, inExclusiveRange(-0.001, 1.0));
+      expect(jumpY, inExclusiveRange(-0.001, 1.0));
+    },
+  );
+
+  for (final held in [false, true]) {
+    testWidgets(
+      'edit while a returning tile is held=$held preserves motion and finishes',
+      (tester) async {
+        final env = await _pumpAlbumGrid(tester);
+        final ids = await _enterIndependentReturn(
+          tester,
+          holdMs: held ? 400 : 300,
+        );
+        final center = _cardRect(tester, ids.secondId).center;
+        final a = held
+            ? await tester.startGesture(
+                center - const Offset(0, 50),
+                pointer: 150,
+              )
+            : null;
+        final b = held
+            ? await tester.startGesture(
+                center + const Offset(0, 50),
+                pointer: 151,
+              )
+            : null;
+        await tester.pump();
+        final before = _cardRect(tester, ids.secondId).center;
+        env.library.addPhotoItemsToAlbum(env.album.albumId, [
+          env.album.photos.first.copyWith(id: 'new_photo'),
+        ]);
+        await tester.pump();
+        expect(
+          (_cardRect(tester, ids.secondId).center - before).distance,
+          lessThan(1.0),
+        );
+        await a?.up();
+        await b?.up();
+        await tester.pumpAndSettle();
+        expect(
+          _cardRect(tester, ids.secondId).top,
+          closeTo(_cardRect(tester, ids.siblingId).top, 0.5),
+        );
+      },
+    );
+  }
   for (final holdMs in [60, 400]) {
     testWidgets('outgoing tiles stay continuous after a $holdMs ms hold', (
       tester,

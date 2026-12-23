@@ -3556,7 +3556,18 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
             // 使用单调令牌守护松手清理：二次捏合打断 _rowSettle.reverse() 时绝不误清 _focus。
             final released = _focus;
             final int token = ++_rowSettleToken;
-            if (released == null) return;
+            if (released == null) {
+              // An edit invalidates the grid coordinates, but a caught tile
+              // can still be mounted and waiting for this pointer release.
+              for (final tile in _caughtTiles.values.toList()) {
+                if (AppMotion.reduceMotionOf(context)) {
+                  tile.clearFreeze();
+                } else {
+                  tile.releaseWith(this, _rowSettle.duration!);
+                }
+              }
+              return;
+            }
             final reduceMotion = AppMotion.reduceMotionOf(context);
             if (reduceMotion) {
               released.clearFrozenTravel();
