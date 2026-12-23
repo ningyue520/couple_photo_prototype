@@ -42,3 +42,16 @@ separately from the latest contact. Keep caught travel attached by photo ID
 until release, replacement, or disposal. Do not keep obsolete album data.
 Replay all five original cases and prior trajectory, teardown and pinch gates,
 then repeat the device probe. Isolate this fix for comparison with stage 4.
+
+## Verification record
+
+Verified the final product tree at 1f6b943 with Flutter analysis, the standard
+Android x64 Debug entry point, 1616 full-suite passes and 91 overlapping
+targeted passes including independent review files. The Profile probe used
+four identical loops per build on a 60 Hz API 28 x64 emulator. The viewer
+response median (including a fixed 50 ms touch) changed from 132 to 92.5 ms.
+Viewer ID reads fell from 25005059 to 10060 for 5000 photos. Pinch raster
+p95 changed from 81.32 to 63.26 ms, but the longest consecutive misses rose
+from 3 to 7. Do not claim a pacing or memory pass from these results.
+Hardware, sustained thermal load and native display latency remain unverified.
+See the external V12.5 stage 5 evidence and review handoff for reproduction.
