@@ -691,9 +691,11 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
         : photo.isLocalFile
         ? '本机原图可用 · ${_formatFileSize(photo.fileSizeBytes)}'
         : '应用内置样例 · ${_formatFileSize(photo.fileSizeBytes)}';
+    final hasMotion = photo.hasLocalMotionVideo &&
+        (!isSyncRef || AlbumLibraryStore.hasMotionFile(photo.motionVideoPath));
     final String liveStatusText = !photo.isLivePhoto
         ? '静态照片（无实况视频）'
-        : photo.hasLocalMotionVideo
+        : hasMotion
         ? '实况照片（本机含动态视频）'
         : '实况照片（动态视频待本地获取）';
 
@@ -719,7 +721,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
             bridge != null &&
             isSyncRef &&
             photo.isLivePhoto &&
-            !photo.hasLocalMotionVideo &&
+            !hasMotion &&
             record.isMotionPhoto &&
             !record.isTrashed &&
             store.mergeEngine.albumForMedia(record.albumId)?.isSealedSurprise ==

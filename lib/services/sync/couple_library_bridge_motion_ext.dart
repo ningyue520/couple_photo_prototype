@@ -57,7 +57,8 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
           return;
         }
       }
-      await file.delete();
+      // Keep the final reference scan and unlink in one isolate turn.
+      file.deleteSync();
     } catch (_) {
       // Preserve inaccessible files for later maintenance.
     }
@@ -211,7 +212,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       if (!valid()) {
         return;
       }
-      if (meta?['motionVideoPath'] == null &&
+      if (!AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
           !PhotoImageProviders.hasCachedSyncBlobOriginal(hash)) {
         final lan = coupleSpaceStore.activeTransport;
         if (!record.isMotionPhoto ||
@@ -234,7 +235,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       if (!valid()) {
         return;
       }
-      if (meta?['motionVideoPath'] == null &&
+      if (!AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
           CoupleLibraryBridge.independentMotion &&
           record.motionBlobHash.isNotEmpty &&
           space.bandwidthPolicy != SyncBandwidthPolicy.metadataOnly) {
@@ -350,7 +351,8 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
         message: '未找到可用的共享照片记录',
       );
     }
-    if (localPhoto.hasLocalMotionVideo) {
+    if (localPhoto.hasLocalMotionVideo &&
+        AlbumLibraryStore.hasMotionFile(localPhoto.motionVideoPath)) {
       return const SyncedMotionRetryResult(
         status: SyncedMotionRetryStatus.alreadyLocal,
         message: '本机已包含实况动态视频',
@@ -430,7 +432,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
           lan is LanRealtimeTransport && lan.hasConnectedPeer;
 
       // Native motion attachment requires an on-disk original even for a separate video.
-      if (meta?['motionVideoPath'] == null) {
+      if (!AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath'])) {
         if (!hasLivePeer) {
           return const SyncedMotionRetryResult(
             status: SyncedMotionRetryStatus.notConnected,
@@ -463,7 +465,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
           message: '共享状态已变更，已取消实况获取',
         );
       }
-      if (meta?['motionVideoPath'] == null &&
+      if (!AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
           CoupleLibraryBridge.independentMotion &&
           record.motionBlobHash.isNotEmpty) {
         if (!hasLivePeer) {

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:couple_photo_prototype/services/album_library_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_space_store.dart';
 import 'package:couple_photo_prototype/services/sync/couple_library_bridge.dart';
@@ -51,8 +53,13 @@ void main() {
       const sync = MethodChannel('s3/motion');
       final hash = 'ab' * 32;
       final track = 'cd' * 32;
+      final scratch = await Directory.systemTemp.createTemp('motion_s3_');
+      addTearDown(() => scratch.delete(recursive: true));
+      final path = '${scratch.path}/motion/$hash.motion.mp4'.replaceAll('\\', '/');
+      await File(path).create(recursive: true);
+      await File(path).writeAsBytes([1, 2, 3]);
       final meta = {
-        'motionVideoPath': '/sync_blobs/${'ef' * 32}/motion/$hash.motion.mp4',
+        'motionVideoPath': path,
         'hasMotionAudio': true,
         'motionRotation': 90,
         'motionDurationMs': 1850,

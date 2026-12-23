@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io' show FileStat, FileSystemEntityType, FileSystemException, Platform;
 import 'dart:isolate';
 
 import 'package:flutter/foundation.dart' show ValueListenable, kIsWeb, listEquals;
@@ -3106,6 +3106,16 @@ class AlbumLibraryStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  static bool hasMotionFile(Object? path) {
+    if (path is! String || path.trim().isEmpty) return false;
+    try {
+      final stat = FileStat.statSync(path);
+      return stat.type == FileSystemEntityType.file && stat.size > 0;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
   bool attachSyncedMotion(String albumId, String id, String hash, Map<Object?,Object?> meta) {
     if (_disposed || _storageFrozen) return false;
     final i = _albums.indexWhere((a) => a.albumId == albumId);
@@ -3116,8 +3126,11 @@ class AlbumLibraryStore extends ChangeNotifier {
     if (j < 0) return false;
     final photos = [...album.photos];
     final path = meta['motionVideoPath'];
-    if (path is! String || !path.endsWith('/motion/$hash.motion.mp4') ||
-        photos[j].motionVideoPath == path) { return false; }
+    if (path is! String ||
+        !path.endsWith('/motion/$hash.motion.mp4') ||
+        !hasMotionFile(path)) {
+      return false;
+    }
     photos[j] = photos[j].copyWith(mediaType:'motion_photo',motionVideoPath:path,
       motionDurationMs:meta['motionDurationMs'] as int?, hasMotionAudio:meta['hasMotionAudio'] as bool?,
       motionWidth:meta['motionWidth'] as int?,motionHeight:meta['motionHeight'] as int?,

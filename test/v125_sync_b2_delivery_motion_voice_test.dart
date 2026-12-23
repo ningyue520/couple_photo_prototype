@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:couple_photo_prototype/models/album_model.dart';
 import 'package:couple_photo_prototype/models/couple_space_model.dart';
@@ -435,6 +436,9 @@ void main() {
         () async {
           var motionDownloads = 0;
           var originalChecked = false;
+          final scratch = await Directory.systemTemp.createTemp('motion_b2_');
+          addTearDown(() => scratch.delete(recursive: true));
+          final dir = await Directory('${scratch.path}/motion').create();
           var resolvedPath = '';
           messenger.setMockMethodCallHandler(storageChannel, (call) async {
             if (call.method == 'read') return null;
@@ -460,7 +464,8 @@ void main() {
               };
             }
             if (call.method == 'commitSyncedMotion') {
-              resolvedPath = '/user_photos/motion/${'d' * 64}.motion.mp4';
+              resolvedPath = '${dir.path}/${'d' * 64}.motion.mp4'.replaceAll('\\', '/');
+              await File(resolvedPath).writeAsBytes([1, 2, 3]);
               return <String, Object?>{
                 'motionVideoPath': resolvedPath,
                 'motionDurationMs': 2100,

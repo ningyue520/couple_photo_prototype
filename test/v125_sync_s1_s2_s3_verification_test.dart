@@ -725,6 +725,7 @@ void main() {
         final motionFile = File(expectedPath);
         await motionFile.writeAsBytes([1, 2, 3]);
         var committed = false;
+        var restoreFile = false;
 
         messenger.setMockMethodCallHandler(storageChannel, (call) async {
           if (call.method == 'read') return null;
@@ -747,6 +748,7 @@ void main() {
           }
           if (call.method == 'commitSyncedMotion') {
             committed = true;
+            if (restoreFile) await motionFile.writeAsBytes([4, 5, 6]);
             return <String, Object?>{
               'motionVideoPath': expectedPath,
               'motionDurationMs': 2100,
@@ -905,6 +907,22 @@ void main() {
         expect(alreadyRes.status, SyncedMotionRetryStatus.alreadyLocal);
         expect(downloadCount, 1);
 
+        // Stale native metadata must not turn a missing file into success.
+        await motionFile.delete();
+        Future<SyncedMotionRetryStatus> retry() async =>
+            (await bridge.retrySyncedMotionForPhoto(syncedLive.id)).status;
+        expect(await retry(), SyncedMotionRetryStatus.downloadFailed);
+        await Directory(expectedPath).create();
+        expect(await retry(), SyncedMotionRetryStatus.downloadFailed);
+        await Directory(expectedPath).delete();
+        await motionFile.create();
+        expect(await retry(), SyncedMotionRetryStatus.downloadFailed);
+        restoreFile = true;
+        expect(await retry(), SyncedMotionRetryStatus.attached);
+        expect(await motionFile.readAsBytes(), [4, 5, 6]);
+        expect(await retry(), SyncedMotionRetryStatus.alreadyLocal);
+        expect(downloadCount, 5);
+
         await bridge.deleteUnauthorizedMotionFile(
           expectedPath,
           albumId: 'another_album',
@@ -917,6 +935,23 @@ void main() {
           photoId: syncedLive.id,
         );
         expect(await motionFile.exists(), isFalse);
+        // A late attachment after cleanup must not publish a dangling path.
+        final second = library.createAlbum(
+          title: 'Second',
+          initialPhotos: [syncedLive.copyWith(id: 'second_live')],
+        );
+        bool attachSecond() => library.attachSyncedMotion(
+          second.albumId, 'second_live', photoHash,
+          {'motionVideoPath': expectedPath},
+        );
+        expect(attachSecond(), isFalse);
+        await motionFile.writeAsBytes([7]);
+        final cleanup = bridge.deleteUnauthorizedMotionFile(
+          expectedPath, albumId: album.albumId, photoId: syncedLive.id,
+        );
+        expect(attachSecond(), isTrue);
+        await cleanup;
+        expect(await motionFile.readAsBytes(), [7]);
       },
     );
 
