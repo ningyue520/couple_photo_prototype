@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/rendering.dart' show BoxHitTestResult, PipelineOwner, RenderSliverGrid, RenderFractionalTranslation, RenderProxySliver, SliverHitTestResult, PaintingContext;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -121,29 +122,58 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
   final _scrollController = _AlbumScrollController();
   _GridFocus? _focus;
   bool _pinchContact = false;
+  int _rowSettleToken = 0;
+  ValueListenable<PinchZoomProgress<int>>? _pinchProgressListenable;
+  Listenable? _rowMotionListenable;
   late final _reflow = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 180),
+    duration: const Duration(milliseconds: 200),
   );
   late final _rowSettle = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 190),
+    duration: const Duration(milliseconds: 220),
   );
 
-  void _captureFocus(Offset center, int columns) {
+  int _detentIndexForColumns(List<PinchZoomDetent<int>> detents, int columns) {
+    final idx = detents.indexWhere((d) => d.value == columns);
+    return idx >= 0 ? idx : 0;
+  }
+
+  void _captureFocus(
+    Offset center,
+    int columns,
+    List<PinchZoomDetent<int>> detents,
+  ) {
     _pinchContact = true;
+    ++_rowSettleToken;
     final previous = _focus;
     _focus = null;
+    final int detentIndex = _detentIndexForColumns(detents, columns);
     if (previous != null && _rowSettle.isAnimating) {
       final box = _itemKeys[previous.id]?.currentContext?.findRenderObject();
-      if (box is RenderBox && box.attached && box.hasSize &&
-          box.size.contains(box.globalToLocal(center))) {
-        // Preserve the partially settled row when the same photo is grabbed.
+      if (box is RenderBox &&
+          box.attached &&
+          box.hasSize &&
+          box.size.contains(box.globalToLocal(center)) &&
+          _scrollController.positions.length == 1) {
+        // 半归位期间重新捏住同一张照片：按当前实际残余偏移与真实滚动位原地重锚，
+        // 避免取消旧动画时清空 _focus，也保证后续再次跨档 0 跳位。
+        final double remainingDx = previous.currentShift(
+          _pinchProgressListenable?.value,
+          _rowSettle.value,
+        );
         _rowSettle.stop();
-        _focus = previous;
+        _rowSettle.value = 1;
+        _focus = previous.reanchor(
+          nextColumns: columns,
+          nextDetentIndex: detentIndex,
+          nextScroll: _scrollController.offset,
+          remainingDx: remainingDx,
+        );
         return;
       }
     }
+    _rowSettle.stop();
     _rowSettle.value = 0;
     if (_scrollController.positions.length != 1) return;
     final stage = _scrollableStageKey.currentContext?.findRenderObject();
@@ -156,15 +186,22 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     for (final entry in _itemKeys.entries) {
       final ctx = entry.value.currentContext;
       final box = ctx?.findRenderObject();
-      if (ctx == null || box is! RenderBox || !box.attached ||
-          !box.hasSize || box.size.isEmpty) {
+      if (ctx == null ||
+          box is! RenderBox ||
+          !box.attached ||
+          !box.hasSize ||
+          box.size.isEmpty) {
         continue;
       }
-      final rect = Rect.fromPoints(box.localToGlobal(Offset.zero),
-          box.localToGlobal(box.size.bottomRight(Offset.zero)));
+      final rect = Rect.fromPoints(
+        box.localToGlobal(Offset.zero),
+        box.localToGlobal(box.size.bottomRight(Offset.zero)),
+      );
       if (!rect.overlaps(bounds) || !rect.isFinite) continue;
-      final nearest = Offset(center.dx.clamp(rect.left, rect.right),
-          center.dy.clamp(rect.top, rect.bottom));
+      final nearest = Offset(
+        center.dx.clamp(rect.left, rect.right),
+        center.dy.clamp(rect.top, rect.bottom),
+      );
       final distance = (nearest - center).distanceSquared;
       if (distance >= best) continue;
       final item = ctx.findAncestorWidgetOfExactType<GridDragSelectItem>();
@@ -188,21 +225,33 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       local -= chapter.photos.length;
       preceding.add(chapter.photos.length);
     }
-    _focus = _GridFocus(nearestItem.itemKey, nearestItem.index, local,
-        groupLength, preceding, fraction, width, columns, _scrollController.offset);
+    _focus = _GridFocus(
+      nearestItem.itemKey,
+      nearestItem.index,
+      local,
+      groupLength,
+      preceding,
+      fraction,
+      width,
+      columns,
+      _scrollController.offset,
+      initialDetentIndex: detentIndex,
+    );
   }
 
-  void _alignFocus(int columns) {
+  void _alignFocus(int columns, List<PinchZoomDetent<int>> detents) {
     final focus = _focus;
     if (focus == null ||
-        (_rowSettle.isAnimating && _rowSettle.status == AnimationStatus.reverse) ||
+        (_rowSettle.isAnimating &&
+            _rowSettle.status == AnimationStatus.reverse) ||
         _scrollController.positions.length != 1 ||
         focus.index >= _cachedDisplayPhotos.length ||
         _cachedDisplayPhotos[focus.index].id != focus.id) {
       return;
     }
     final position = _scrollController.position as _AlbumPosition;
-    position.pinchTarget = focus.scroll + focus.y(columns) - focus.y(focus.columns);
+    position.pinchTarget =
+        focus.scroll + focus.y(columns) - focus.y(focus.columns);
     if (AppMotion.reduceMotionOf(context)) return;
     final stage = _scrollableStageKey.currentContext?.findRenderObject();
     if (stage is! RenderBox || !stage.hasSize) return;
@@ -217,6 +266,12 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         focus.origins[entry.key] = center;
       }
     }
+    focus.onColumnsChanged(
+      nextColumns: columns,
+      nextDetentIndex: _detentIndexForColumns(detents, columns),
+      progress: _pinchProgressListenable?.value,
+      settleValue: _rowSettle.value,
+    );
     _rowSettle.value = 1;
     _reflow.forward(from: 0);
   }
@@ -3388,26 +3443,71 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
               displayPhotos.isNotEmpty &&
               !_isReordering,
           soundEnabled: widget.libraryStore.pinchDetentSoundEnabled,
+          snapHapticCooldownMs: 72,
           dialTopInset: isTabletLandscape
               ? 18.0
               : MediaQuery.paddingOf(context).top +
                   (effectivePinned ? 100.0 : 56.0),
           onFirstContact: () => _pinchContact = false,
-          onPinchStart: (center) => _captureFocus(center, effectiveGridCols),
+          onPinchStart: (center) =>
+              _captureFocus(center, effectiveGridCols, activeGridDetents),
           onPinchEnd: () {
-            // A release can commit a new column count before its first layout.
+            // 使用单调令牌守护松手清理：二次捏合打断 _rowSettle.reverse() 时绝不误清 _focus。
             final released = _focus;
-            _rowSettle.reverse().whenCompleteOrCancel(() {
-              if (identical(_focus, released)) _focus = null;
-            });
+            final int token = ++_rowSettleToken;
+            if (released == null) return;
+            final bool needsSettle =
+                !AppMotion.reduceMotionOf(context) &&
+                released.beginRelease(
+                  _pinchProgressListenable?.value,
+                  _rowSettle.value,
+                );
+            if (!needsSettle) {
+              _rowSettle.value = 0;
+              if (_reflow.isAnimating) {
+                void onReflowDone(AnimationStatus status) {
+                  if (status == AnimationStatus.completed ||
+                      status == AnimationStatus.dismissed) {
+                    _reflow.removeStatusListener(onReflowDone);
+                    if (mounted &&
+                        token == _rowSettleToken &&
+                        identical(_focus, released)) {
+                      _focus = null;
+                    }
+                  }
+                }
+                _reflow.addStatusListener(onReflowDone);
+              } else {
+                _focus = null;
+              }
+              return;
+            }
+            _rowSettle.value = 1;
+            unawaited(
+              _rowSettle.reverse().then<void>((_) {
+                if (mounted &&
+                    token == _rowSettleToken &&
+                    identical(_focus, released)) {
+                  _focus = null;
+                }
+              }, onError: (_) {}),
+            );
           },
           onDetentChanged: (nextCols) {
-            _alignFocus(nextCols);
-            if (mounted && _resolveEffectiveGridColumns(windowSpec) != nextCols) {
+            _alignFocus(nextCols, activeGridDetents);
+            if (mounted &&
+                _resolveEffectiveGridColumns(windowSpec) != nextCols) {
               _setGridColumns(windowSpec, nextCols);
             }
           },
           builder: (context, scrollLockListenable, progressListenable) {
+            if (!identical(_pinchProgressListenable, progressListenable)) {
+              _pinchProgressListenable = progressListenable;
+              _rowMotionListenable = Listenable.merge(<Listenable>[
+                _rowSettle,
+                progressListenable,
+              ]);
+            }
             final List<String> orderedGridIds = displayPhotos
                 .map((p) => p.id)
                 .toList(growable: false);
@@ -4708,12 +4808,18 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         child: card,
       );
       final focus = _focus;
-      if (focus == null) return item;
+      final progressListenable = _pinchProgressListenable;
+      final rowMotion = _rowMotionListenable;
+      if (focus == null || progressListenable == null || rowMotion == null) {
+        return item;
+      }
       final origin = focus.origins[photo.id];
       return focus.positionTile(
         globalIndex,
         effectiveGridCols,
         _rowSettle,
+        progressListenable,
+        rowMotion,
         origin == null || _reflow.isCompleted
             ? item
             : _TileTravel(origin: origin, animation: _reflow, child: item),

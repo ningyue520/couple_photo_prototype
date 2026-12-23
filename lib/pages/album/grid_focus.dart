@@ -57,8 +57,14 @@ class _GridFocus {
     this.fraction,
     this.width,
     this.columns,
-    this.scroll,
-  );
+    this.scroll, {
+    required int initialDetentIndex,
+    double initialShift = 0.0,
+  }) : activeColumns = columns,
+       activeDetentIndex = initialDetentIndex,
+       activeShift = initialShift,
+       entryContinuousIndex = initialDetentIndex.toDouble(),
+       entryDirection = 0;
 
   final origins = <String, Offset>{};
   final String id;
@@ -70,6 +76,14 @@ class _GridFocus {
   final double width;
   final int columns;
   final double scroll;
+
+  int activeColumns;
+  int activeDetentIndex;
+  double activeShift;
+  double entryContinuousIndex;
+  int entryDirection;
+  double releaseStartShift = 0.0;
+  bool isSettlingRelease = false;
 
   static const gap = _AlbumPageState._gridSpacing;
   static const aspect = 0.92;
@@ -92,36 +106,111 @@ class _GridFocus {
     return (localIndex % count) * (w + gap) + fraction.dx * w;
   }
 
+  double pinchWeightFor(PinchZoomProgress<int>? progress) {
+    if (activeShift.abs() < 0.01) return 0.0;
+    if (progress == null || entryDirection == 0) return 1.0;
+    final double z = progress.continuousIndex;
+    final double target = activeDetentIndex.toDouble();
+    final double edge = entryContinuousIndex;
+    if (entryDirection < 0) {
+      // 放大跨档（如 3->2）：在临界点与反向迟滞带保持 100% 焦点补偿，
+      // 继续张开趋近目标原生列宽时通过 smoothstep 平滑消化横向残差，消除保持留白。
+      if (z >= edge) return 1.0;
+      final double span = math.max(0.05, edge - target);
+      final double u = ((edge - z) / span).clamp(0.0, 1.0);
+      return 1.0 - (u * u * (3.0 - 2.0 * u));
+    } else {
+      // 缩小跨档（如 3->4）：同理在临界带保持 100% 精准锚定，趋近目标档时平滑收口。
+      if (z <= edge) return 1.0;
+      final double span = math.max(0.05, target - edge);
+      final double u = ((z - edge) / span).clamp(0.0, 1.0);
+      return 1.0 - (u * u * (3.0 - 2.0 * u));
+    }
+  }
+
+  double currentShift(PinchZoomProgress<int>? progress, double settleValue) {
+    if (isSettlingRelease) {
+      return releaseStartShift * Curves.easeOutCubic.transform(settleValue);
+    }
+    return activeShift * pinchWeightFor(progress);
+  }
+
+  void onColumnsChanged({
+    required int nextColumns,
+    required int nextDetentIndex,
+    required PinchZoomProgress<int>? progress,
+    required double settleValue,
+  }) {
+    final double currentActualX =
+        x(activeColumns) + currentShift(progress, settleValue);
+    final int prevIndex = activeDetentIndex;
+    final int dir = (nextDetentIndex - prevIndex).sign;
+    activeColumns = nextColumns;
+    activeDetentIndex = nextDetentIndex;
+    activeShift = currentActualX - x(nextColumns);
+    if (activeShift.abs() < 0.05 || dir == 0) {
+      activeShift = 0.0;
+      entryDirection = 0;
+      entryContinuousIndex = nextDetentIndex.toDouble();
+    } else {
+      entryDirection = dir;
+      final double threshold = 0.5 + DetentPinchMath.hysteresisHalfBand;
+      entryContinuousIndex = (nextDetentIndex - dir) + dir * threshold;
+    }
+    isSettlingRelease = false;
+    releaseStartShift = 0.0;
+  }
+
+  bool beginRelease(PinchZoomProgress<int>? progress, double settleValue) {
+    final double remaining = currentShift(progress, settleValue);
+    releaseStartShift = remaining;
+    isSettlingRelease = true;
+    return remaining.abs() >= 0.25;
+  }
+
+  _GridFocus reanchor({
+    required int nextColumns,
+    required int nextDetentIndex,
+    required double nextScroll,
+    required double remainingDx,
+  }) {
+    return _GridFocus(
+      id,
+      index,
+      localIndex,
+      groupLength,
+      precedingCounts,
+      fraction,
+      tileWidth(nextColumns),
+      nextColumns,
+      nextScroll,
+      initialDetentIndex: nextDetentIndex,
+      initialShift: remainingDx,
+    );
+  }
+
   Widget positionTile(
     int tileIndex,
     int count,
     Animation<double> settle,
+    ValueListenable<PinchZoomProgress<int>> progressListenable,
+    Listenable mergedListenable,
     Widget child,
   ) {
     final delta = tileIndex - index;
     final col = localIndex % count;
-    final shift = x(columns) - x(count);
-    final stride = tileWidth(count) + gap;
     if (localIndex + delta >= groupLength ||
         col + delta < 0 ||
-        col + delta >= count ||
-        shift.abs() < .01 ||
-        count == columns) {
+        col + delta >= count) {
       return child;
     }
-    // Keep adjacent tiles intact. Rotate only full slots within this row,
-    // then slide the row by the remaining fraction of a slot.
-    final length = math.min(count, groupLength - localIndex + col);
-    // Resolve the slot once. Re-rounding it during release teleports a tile.
-    final slots = (shift / stride).round().clamp(-col, length - col - 1);
-    final column = col + delta;
-    final wrapped = (column + slots) % length;
-    final offset = shift + (wrapped - column - slots) * stride;
+    // 严格保留原始从左到右的照片顺序，不做破坏顺序的同行环绕。
     return AnimatedBuilder(
-      animation: settle,
+      animation: mergedListenable,
       child: child,
       builder: (context, tile) {
-        final dx = offset * Curves.easeInOutCubic.transform(settle.value);
+        final double dx = currentShift(progressListenable.value, settle.value);
+        if (dx.abs() < 0.01) return tile!;
         return Transform.translate(offset: Offset(dx, 0), child: tile);
       },
     );
@@ -183,7 +272,7 @@ class _RenderTileTravel extends RenderFractionalTranslation {
   }
 
   double get _remaining =>
-      1 - Curves.easeInOutCubic.transform(_animation.value);
+      1 - Curves.easeOutCubic.transform(_animation.value);
 
   @override
   Offset get translation => _painted;
