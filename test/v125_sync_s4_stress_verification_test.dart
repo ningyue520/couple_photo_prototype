@@ -332,6 +332,54 @@ void main() {
 
   group('V12.5 B-Verification — S4 Full Same-Connection Stress & Recovery', () {
     test(
+      'a new LAN gap is saved before the ordinary debounce interval',
+      () async {
+        final h = await createHarness();
+        final now = h.getNowMs();
+
+        final albumOp = SyncOp(
+          opId: 'op_s41_album',
+          spaceId: h.sender.space.spaceId,
+          authorMemberId: h.sender.myMemberId,
+          deviceId: h.sender.myDeviceId,
+          hlc: HlcTimestamp(
+            physicalMs: now + 1,
+            logicalCounter: 0,
+            deviceId: h.sender.myDeviceId,
+          ),
+          type: SyncOpType.albumMetaUpdate,
+          entityId: 'album_s41',
+          payload: const <String, Object?>{
+            'title': 'S4 自动对账相册',
+            'layer': 'shared',
+          },
+        );
+        final ops = await sealOpsFromSender(
+          h.sender,
+          [albumOp],
+          restoreLan: h.senderLan,
+          receiverDeviceId: h.receiver.myDeviceId,
+        );
+        expect(await h.receiver.flushChanges(), isTrue);
+        expect(h.receiver.hasPendingLanReconcile, isFalse);
+        h.receiverLan.recordInboundRejection(ops.last);
+        h.receiverLan.onInboundGapRecorded!(h.receiverLan);
+        expect(h.receiver.hasPendingLanReconcile, isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        final restored = CoupleSpaceStore(
+          initialMemberId: h.receiver.myMemberId,
+          initialDeviceId: h.receiver.myDeviceId,
+          enableDiskPersistence: false,
+        );
+        addTearDown(restored.dispose);
+        restored.importPersistenceSnapshot(
+          Map<String, dynamic>.from(jsonDecode(h.getSavedSnapshotJson()!) as Map),
+        );
+        expect(restored.hasPendingLanReconcile, isTrue);
+      },
+    );
+
+    test(
       'S4-1 (auto reconcile only, no syncNow): block consumption -> fill 512 queue -> reject & evict same business item -> out-of-order multi-chunk checkpoint auto-persists & clears gap; verify entity, original sha256, trash tombstone, zero duplicate activities & cold restart',
       () async {
         final entered = Completer<void>();

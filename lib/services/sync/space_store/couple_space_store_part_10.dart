@@ -16,11 +16,16 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
     if (_disposed || !identical(_transport, transport) || !isPaired) {
       return;
     }
-    _syncPendingLanReconcileFromTransport(transport);
-    _schedulePersist();
+    final changed = _syncPendingLanReconcileFromTransport(transport);
+    if (changed && enableDiskPersistence && !_disposing) {
+      // Eviction has already removed the payload. Persist the retry marker now.
+      unawaited(flushChanges());
+    } else {
+      _schedulePersist();
+    }
   }
 
-  void _syncPendingLanReconcileFromTransport(LanRealtimeTransport transport) {
+  bool _syncPendingLanReconcileFromTransport(LanRealtimeTransport transport) {
     final nextPeers = transport.pendingGapPeers;
     final nextAll = transport.isInboundGapAllPeers;
     final changed =
@@ -36,6 +41,7 @@ extension CoupleSpaceStorePart10 on CoupleSpaceStore {
       _persistDirty = true;
       _setSyncStatus(_deriveHealthyStatus());
     }
+    return changed;
   }
 
   void _pruneRevokedLanReconcilePeers(
