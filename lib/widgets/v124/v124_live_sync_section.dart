@@ -185,31 +185,63 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
     return results;
   }
 
-  PhotoDelivery? _resolveDeliveryForView(
+  ({PhotoDelivery? delivery, bool fromCurrentRound}) _resolvePeerEffectiveDelivery(
     String canonicalId,
     CoupleLibraryBridge bridge,
-    String? selectedPeerId,
+    String peerId,
+    PartnerDeviceDeliveryCheck? check,
   ) {
-    if (selectedPeerId != null) {
-      return bridge.photoDelivery(canonicalId, peerId: selectedPeerId);
+    if (check != null &&
+        !check.inconclusive &&
+        check.results.containsKey(canonicalId)) {
+      return (delivery: check.results[canonicalId], fromCurrentRound: true);
     }
-    final summary = bridge.resolvePhotoDeliverySummary(canonicalId);
-    if (summary.perDevice.isEmpty) return null;
+    return (
+      delivery: bridge.photoDelivery(canonicalId, peerId: peerId),
+      fromCurrentRound: false,
+    );
+  }
+
+  ({PhotoDelivery? delivery, bool fromCurrentRound}) _resolveOverviewEffectiveDelivery(
+    String canonicalId,
+    CoupleLibraryBridge bridge,
+    List<PartnerDeviceLabel> partnerDevices,
+    Map<String, PartnerDeviceDeliveryCheck> peerChecksById,
+  ) {
     PhotoDelivery? best;
-    for (final candidate in summary.perDevice.values) {
+    var bestFromRound = false;
+    for (final d in partnerDevices) {
+      final resolved = _resolvePeerEffectiveDelivery(
+        canonicalId,
+        bridge,
+        d.deviceId,
+        peerChecksById[d.deviceId],
+      );
+      final candidate = resolved.delivery;
+      if (candidate == null) continue;
       if (best == null) {
         best = candidate;
+        bestFromRound = resolved.fromCurrentRound;
       } else if (candidate.fullySaved && !best.fullySaved) {
         best = candidate;
+        bestFromRound = resolved.fromCurrentRound;
       } else if (candidate.fullySaved == best.fullySaved) {
-        final candTs = candidate.latestConfirmedAtMs ?? -1;
-        final bestTs = best.latestConfirmedAtMs ?? -1;
-        if (candTs > bestTs) {
+        final candHasOrig = candidate.originalAtMs != null;
+        final bestHasOrig = best.originalAtMs != null;
+        if (candHasOrig && !bestHasOrig) {
           best = candidate;
+          bestFromRound = resolved.fromCurrentRound;
+        } else if (candHasOrig == bestHasOrig) {
+          final candTs = candidate.latestConfirmedAtMs ?? -1;
+          final bestTs = best.latestConfirmedAtMs ?? -1;
+          if (candTs > bestTs) {
+            best = candidate;
+            bestFromRound = resolved.fromCurrentRound;
+          }
         }
       }
     }
-    return best;
+    return (delivery: best, fromCurrentRound: bestFromRound);
   }
 
   Future<void> _handleRefreshDelivery(
@@ -491,31 +523,131 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
             .where((d) => d.deviceId == _selectedPeerId)
             .firstOrNull;
     final effectiveSelectedPeerId = selectedDevice?.deviceId;
-    final perDeviceConfirmedCounts = <String, int>{
+
+    final peerChecksById = <String, PartnerDeviceDeliveryCheck>{};
+    PartnerDeviceLabel? latestCheckDevice;
+    PartnerDeviceDeliveryCheck? latestCheck;
+    for (final d in partnerDevices) {
+      final check = bridge.lastDeliveryCheckForPeer(d.deviceId);
+      if (check == null) continue;
+      peerChecksById[d.deviceId] = check;
+      if (latestCheck == null ||
+          check.checkOrder > latestCheck.checkOrder ||
+          (check.checkOrder == latestCheck.checkOrder &&
+              check.checkedAtMs > latestCheck.checkedAtMs)) {
+        latestCheck = check;
+        latestCheckDevice = d;
+      }
+    }
+    final PartnerDeviceDeliveryCheck? peerCheck =
+        effectiveSelectedPeerId != null
+        ? peerChecksById[effectiveSelectedPeerId]
+        : null;
+    final bool hasEffectivePeerRound =
+        peerCheck != null && !peerCheck.inconclusive;
+    final bool anyPeerHasEffectiveRound = peerChecksById.values.any(
+      (c) => !c.inconclusive,
+    );
+
+    final perDeviceDisplayConfirmedCounts = <String, int>{
       for (final d in partnerDevices) d.deviceId: 0,
     };
 
     final albumMap = <String, List<V124SyncPhotoView>>{};
     final albumConfirmedCount = <String, int>{};
     final albumTitles = <String, String>{};
-    var fullySavedCount = 0;
-    var missingMotionCount = 0;
+    var effectiveFullySavedCount = 0;
+    var effectiveMissingMotionCount = 0;
+    var histFullySavedCount = 0;
+    var histMissingMotionCount = 0;
     var activeTransferringCount = 0;
     int? latestConfirmedAtMs;
 
     for (final item in eligiblePhotos) {
       final photo = item.entry.photo;
       final summary = bridge.resolvePhotoDeliverySummary(item.canonicalId);
-      for (final confirmedPeer in summary.confirmedDeviceIds) {
-        perDeviceConfirmedCounts[confirmedPeer] =
-            (perDeviceConfirmedCounts[confirmedPeer] ?? 0) + 1;
+      for (final d in partnerDevices) {
+        final effPeer = _resolvePeerEffectiveDelivery(
+          item.canonicalId,
+          bridge,
+          d.deviceId,
+          peerChecksById[d.deviceId],
+        );
+        if (effPeer.delivery?.fullySaved == true) {
+          perDeviceDisplayConfirmedCounts[d.deviceId] =
+              (perDeviceDisplayConfirmedCounts[d.deviceId] ?? 0) + 1;
+        }
       }
-      final delivery = _resolveDeliveryForView(
-        item.canonicalId,
-        bridge,
-        effectiveSelectedPeerId,
-      );
-      final qItems = queueByPhoto[item.canonicalId] ?? const <SyncTransferQueueItem>[];
+
+      final PhotoDelivery? histDelivery = effectiveSelectedPeerId != null
+          ? bridge.photoDelivery(
+              item.canonicalId,
+              peerId: effectiveSelectedPeerId,
+            )
+          : null;
+      final bool histFullySaved = effectiveSelectedPeerId != null
+          ? histDelivery?.fullySaved == true
+          : summary.unionFullySaved;
+      final bool histOrigPendingMotion = effectiveSelectedPeerId != null
+          ? (histDelivery != null &&
+                histDelivery.originalAtMs != null &&
+                histDelivery.requiresMotion &&
+                histDelivery.motionAtMs == null)
+          : summary.unionHasOriginalPendingMotion;
+      final int? histLatestTs = effectiveSelectedPeerId != null
+          ? histDelivery?.latestConfirmedAtMs
+          : (summary.unionLatestConfirmedAtMs ?? summary.latestOriginalAtMs);
+      final int? histOrigTs = effectiveSelectedPeerId != null
+          ? histDelivery?.originalAtMs
+          : summary.latestOriginalAtMs;
+
+      if (histFullySaved) {
+        histFullySavedCount++;
+      } else if (histOrigPendingMotion) {
+        histMissingMotionCount++;
+      }
+
+      if (effectiveSelectedPeerId != null) {
+        if (histDelivery?.originalAtMs != null) {
+          if (latestConfirmedAtMs == null ||
+              histDelivery!.originalAtMs! > latestConfirmedAtMs) {
+            latestConfirmedAtMs = histDelivery!.originalAtMs;
+          }
+        }
+        if (histDelivery?.motionAtMs != null) {
+          if (latestConfirmedAtMs == null ||
+              histDelivery!.motionAtMs! > latestConfirmedAtMs) {
+            latestConfirmedAtMs = histDelivery!.motionAtMs;
+          }
+        }
+      } else {
+        for (final ev in summary.perDevice.values) {
+          final ts = ev.latestConfirmedAtMs;
+          if (ts != null &&
+              (latestConfirmedAtMs == null || ts > latestConfirmedAtMs)) {
+            latestConfirmedAtMs = ts;
+          }
+        }
+      }
+
+      final resolvedView = effectiveSelectedPeerId != null
+          ? _resolvePeerEffectiveDelivery(
+              item.canonicalId,
+              bridge,
+              effectiveSelectedPeerId,
+              peerCheck,
+            )
+          : _resolveOverviewEffectiveDelivery(
+              item.canonicalId,
+              bridge,
+              partnerDevices,
+              peerChecksById,
+            );
+      final delivery = resolvedView.delivery;
+      final bool fromCurrentRound = resolvedView.fromCurrentRound;
+
+      final qItems =
+          queueByPhoto[item.canonicalId] ?? const <SyncTransferQueueItem>[];
       final origQueue = qItems
           .where(
             (q) =>
@@ -532,29 +664,17 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
           .firstOrNull;
 
       final bool origConfirmed = delivery?.originalAtMs != null;
-      final bool requiresMotion = delivery?.requiresMotion ?? item.record.isMotionPhoto;
+      final bool requiresMotion =
+          delivery?.requiresMotion ?? item.record.isMotionPhoto;
       final bool motionConfirmed = delivery?.motionAtMs != null;
       final bool fullySaved = delivery?.fullySaved == true;
 
-      if (delivery?.originalAtMs != null) {
-        if (latestConfirmedAtMs == null ||
-            delivery!.originalAtMs! > latestConfirmedAtMs) {
-          latestConfirmedAtMs = delivery!.originalAtMs;
-        }
-      }
-      if (delivery?.motionAtMs != null) {
-        if (latestConfirmedAtMs == null ||
-            delivery!.motionAtMs! > latestConfirmedAtMs) {
-          latestConfirmedAtMs = delivery!.motionAtMs;
-        }
-      }
-
       if (fullySaved) {
-        fullySavedCount++;
+        effectiveFullySavedCount++;
         albumConfirmedCount[item.entry.album.albumId] =
             (albumConfirmedCount[item.entry.album.albumId] ?? 0) + 1;
       } else if (origConfirmed && requiresMotion && !motionConfirmed) {
-        missingMotionCount++;
+        effectiveMissingMotionCount++;
       }
 
       final bool isUploading = qItems.any(
@@ -584,6 +704,13 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
         return V124SyncComponentStatus.unknown;
       }
 
+      String? formatCompTime(int? ts) {
+        if (ts == null) return null;
+        return fromCurrentRound
+            ? '本次 ${_formatClock(ts)}'
+            : '历史 ${_formatClock(ts)}';
+      }
+
       final components = <V124SyncComponentView>[
         V124SyncComponentView(
           id: '${item.canonicalId}_orig',
@@ -596,9 +723,7 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
           totalBytes: origQueue != null && origQueue.totalBytes > 0
               ? origQueue.totalBytes
               : photo.fileSizeBytes,
-          confirmedTimeLabel: delivery?.originalAtMs != null
-              ? _formatClock(delivery!.originalAtMs!)
-              : null,
+          confirmedTimeLabel: formatCompTime(delivery?.originalAtMs),
           errorReason: origQueue?.lastErrorMessage,
           // H1 契约未提供单独补传按钮时严禁展示无依据动作
           canSupplement: false,
@@ -615,26 +740,65 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
             totalBytes: motionQueue != null && motionQueue.totalBytes > 0
                 ? motionQueue.totalBytes
                 : null,
-            confirmedTimeLabel: delivery?.motionAtMs != null
-                ? _formatClock(delivery!.motionAtMs!)
-                : null,
+            confirmedTimeLabel: formatCompTime(delivery?.motionAtMs),
             errorReason: motionQueue?.lastErrorMessage,
             canSupplement: false,
           ),
       ];
 
+      final String histNoteSuffix;
+      if (histFullySaved && histLatestTs != null) {
+        histNoteSuffix = '；历史曾完整确认 ${_formatClock(histLatestTs)}';
+      } else if (histFullySaved) {
+        histNoteSuffix = '；历史曾完整确认';
+      } else if (histOrigTs != null) {
+        histNoteSuffix = '；历史曾确认原图 ${_formatClock(histOrigTs)}';
+      } else {
+        histNoteSuffix = '';
+      }
+
+      final bool checkedByLatestInOverview =
+          effectiveSelectedPeerId == null &&
+          latestCheck != null &&
+          !latestCheck.inconclusive &&
+          latestCheck.results.containsKey(item.canonicalId);
+
       final String photoSummary;
       if (fullySaved) {
-        photoSummary = '对方已保存';
+        final ts = delivery?.latestConfirmedAtMs;
+        if (fromCurrentRound) {
+          photoSummary = ts != null
+              ? '本次已完整确认（${_formatClock(ts)}）'
+              : '本次已完整确认';
+        } else {
+          photoSummary = ts != null
+              ? '历史曾完整确认（${_formatClock(ts)}）'
+              : '历史曾完整确认';
+        }
       } else if (origConfirmed && requiresMotion && !motionConfirmed) {
-        photoSummary = '原图已确认，实况视频待确认（对方可在照片详情重新获取实况）';
+        photoSummary = fromCurrentRound
+            ? '本次仅原图确认，实况视频本次未确认（对方可在照片详情重新获取实况$histNoteSuffix）'
+            : '历史曾确认原图，实况视频待确认（对方可在照片详情重新获取实况）';
+      } else if (!origConfirmed && requiresMotion && motionConfirmed) {
+        photoSummary = fromCurrentRound
+            ? '本次仅实况视频确认，原图本次未确认（未确认不代表对方已删除$histNoteSuffix）'
+            : '历史状态未完整确认，请重新核对';
+      } else if (effectiveSelectedPeerId != null && fromCurrentRound) {
+        photoSummary = '本次未确认（未确认不代表对方已删除$histNoteSuffix）';
+      } else if (checkedByLatestInOverview && latestCheckDevice != null) {
+        photoSummary =
+            '最近核对（${latestCheckDevice.displayLabel}）未确认（未确认不代表对方已删除$histNoteSuffix）';
       } else if (isUploading) {
         photoSummary = '正在传输';
-      } else if (components.any((c) => c.status == V124SyncComponentStatus.failed)) {
+      } else if (components.any(
+        (c) => c.status == V124SyncComponentStatus.failed,
+      )) {
         photoSummary = '传输未完成，可重试';
-      } else if (components.every((c) =>
-          c.status == V124SyncComponentStatus.sentWaitingAck ||
-          c.status == V124SyncComponentStatus.peerConfirmed)) {
+      } else if (components.every(
+        (c) =>
+            c.status == V124SyncComponentStatus.sentWaitingAck ||
+            c.status == V124SyncComponentStatus.peerConfirmed,
+      )) {
         photoSummary = '已发送，等待对方确认';
       } else {
         photoSummary = '等待对方下载或待查询回执';
@@ -675,11 +839,11 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
       batchState = V124SyncBatchState.loading;
     } else if (totalEligible == 0) {
       batchState = V124SyncBatchState.empty;
-    } else if (fullySavedCount == totalEligible) {
+    } else if (effectiveFullySavedCount == totalEligible) {
       batchState = V124SyncBatchState.allConfirmed;
     } else if (activeTransferringCount > 0) {
       batchState = V124SyncBatchState.transferring;
-    } else if (missingMotionCount > 0 || fullySavedCount > 0) {
+    } else if (effectiveMissingMotionCount > 0 || effectiveFullySavedCount > 0) {
       batchState = V124SyncBatchState.partialConfirmed;
     } else {
       batchState = V124SyncBatchState.sentWaitingAck;
@@ -694,35 +858,61 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
     final bool targetOnline = selectedDevice != null
         ? selectedDevice.isOnline
         : liveConnected;
-    final PartnerDeviceDeliveryCheck? peerCheck =
-        effectiveSelectedPeerId != null
-        ? bridge.lastDeliveryCheckForPeer(effectiveSelectedPeerId)
-        : null;
+    final PartnerDeviceDeliveryCheck? activeCheck =
+        effectiveSelectedPeerId != null ? peerCheck : latestCheck;
+    final bool activeInconclusive =
+        _lastRefreshInconclusive || activeCheck?.inconclusive == true;
+
     final String? lastCheckStatusLine;
-    if (_lastRefreshInconclusive || peerCheck?.inconclusive == true) {
-      lastCheckStatusLine = peerCheck != null
-          ? '最近核对（${_formatClock(peerCheck.checkedAtMs)}）：本次未能确认，已保留有效历史'
-          : '最近核对：本次未能确认，已保留有效历史';
-    } else if (peerCheck != null) {
-      lastCheckStatusLine =
-          '最近核对（${_formatClock(peerCheck.checkedAtMs)}）：已核对 ${peerCheck.checkedCount} 张，完整确认 ${peerCheck.confirmedCount} 张';
+    if (selectedDevice != null) {
+      if (activeInconclusive) {
+        lastCheckStatusLine = peerCheck != null
+            ? '最近核对（${_formatClock(peerCheck.checkedAtMs)}）：本次未能确认，已保留有效历史'
+            : '最近核对：本次未能确认，已保留有效历史';
+      } else if (peerCheck != null) {
+        lastCheckStatusLine =
+            '最近核对（${_formatClock(peerCheck.checkedAtMs)}）：已核对 ${peerCheck.checkedCount} 张，本次完整确认 ${peerCheck.confirmedCount} 张';
+      } else {
+        lastCheckStatusLine = null;
+      }
     } else {
-      lastCheckStatusLine = null;
+      if (_lastRefreshInconclusive && latestCheck == null) {
+        lastCheckStatusLine = '最近核对：本次未能确认，已保留有效历史';
+      } else if (latestCheck != null && latestCheckDevice != null) {
+        if (_lastRefreshInconclusive || latestCheck.inconclusive) {
+          lastCheckStatusLine =
+              '最近核对（${latestCheckDevice.displayLabel} · ${_formatClock(latestCheck.checkedAtMs)}）：本次未能确认，已保留有效历史';
+        } else {
+          lastCheckStatusLine =
+              '最近核对（${latestCheckDevice.displayLabel} · ${_formatClock(latestCheck.checkedAtMs)}）：已核对 ${latestCheck.checkedCount} 张，本次完整确认 ${latestCheck.confirmedCount} 张';
+        }
+      } else {
+        lastCheckStatusLine = null;
+      }
     }
 
     final String scopeCaption = selectedDevice == null
         ? '仅核对原图和所需实况视频，不含独立留声 · 至少一台设备曾确认，不代表全部设备'
         : '仅核对原图和所需实况视频，不含独立留声 · 仅定向核对 ${selectedDevice.displayLabel}';
 
+    final bool roundHasUnconfirmed =
+        activeCheck != null &&
+        !activeCheck.inconclusive &&
+        activeCheck.confirmedCount < activeCheck.checkedCount;
+
     final String nextStepHint;
-    if (_lastRefreshInconclusive) {
+    if (activeInconclusive) {
       nextStepHint =
           '本次未能收到有效回执（可能对方离线、繁忙或版本暂不支持），不能据此判断原因；已保留历史记录，请稍后重试。';
-    } else if (missingMotionCount > 0) {
+    } else if (effectiveMissingMotionCount > 0) {
       nextStepHint =
-          '有 $missingMotionCount 张实况照片原图已确认、实况视频待确认（整张不计入已保存）；对方可在照片详情重新获取实况。';
-    } else if (fullySavedCount == totalEligible && totalEligible > 0) {
-      nextStepHint = '所有当前共享照片均曾核对到保存回执（历史回执不证明当前原件仍在，亦不作为清理原图依据）。';
+          '有 $effectiveMissingMotionCount 张实况照片原图已确认、实况视频待确认（整张不计入已保存）；对方可在照片详情重新获取实况。';
+    } else if (roundHasUnconfirmed) {
+      final unconfirmed = activeCheck.checkedCount - activeCheck.confirmedCount;
+      nextStepHint =
+          '本次核对有 $unconfirmed 张照片未得到确认（未确认不代表对方已删除）；已保留原有历史确认记录，可稍后重试核对。';
+    } else if (effectiveFullySavedCount == totalEligible && totalEligible > 0) {
+      nextStepHint = '所有当前共享照片均已核对到保存回执（历史回执不证明当前原件仍在，亦不作为清理原图依据）。';
     } else if (selectedDevice != null && !selectedDevice.isOnline) {
       nextStepHint = '所选设备「${selectedDevice.displayLabel}」当前离线，不会自动切换到其他设备查询。';
     } else if (liveConnected) {
@@ -735,13 +925,32 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
     if (totalEligible == 0) {
       summaryLine = '当前暂无共享相册照片';
     } else if (selectedDevice != null) {
-      summaryLine = missingMotionCount > 0
-          ? '${selectedDevice.displayLabel} · 曾完整确认 $fullySavedCount/$totalEligible 张 · $missingMotionCount 张实况待确认'
-          : '${selectedDevice.displayLabel} · 曾完整确认 $fullySavedCount/$totalEligible 张';
+      if (activeInconclusive) {
+        summaryLine =
+            '${selectedDevice.displayLabel} · 本次未能确认（历史曾完整确认 $histFullySavedCount/$totalEligible 张）';
+      } else if (hasEffectivePeerRound) {
+        summaryLine = effectiveMissingMotionCount > 0
+            ? '${selectedDevice.displayLabel} · 本次完整确认 ${peerCheck.confirmedCount}/${peerCheck.checkedCount} 张 · $effectiveMissingMotionCount 张实况待确认（历史曾完整确认 $histFullySavedCount/$totalEligible 张）'
+            : '${selectedDevice.displayLabel} · 本次完整确认 ${peerCheck.confirmedCount}/${peerCheck.checkedCount} 张（历史曾完整确认 $histFullySavedCount/$totalEligible 张）';
+      } else {
+        summaryLine = histMissingMotionCount > 0
+            ? '${selectedDevice.displayLabel} · 历史曾完整确认 $histFullySavedCount/$totalEligible 张 · $histMissingMotionCount 张实况待确认'
+            : '${selectedDevice.displayLabel} · 历史曾完整确认 $histFullySavedCount/$totalEligible 张';
+      }
     } else {
-      summaryLine = missingMotionCount > 0
-          ? '对方已保存 $fullySavedCount/$totalEligible 张 · $missingMotionCount 张实况待确认'
-          : '对方已保存 $fullySavedCount/$totalEligible 张';
+      if (anyPeerHasEffectiveRound) {
+        summaryLine = effectiveMissingMotionCount > 0
+            ? '当前确认 $effectiveFullySavedCount/$totalEligible 张 · $effectiveMissingMotionCount 张实况待确认（历史曾完整确认 $histFullySavedCount/$totalEligible 张）'
+            : '当前确认 $effectiveFullySavedCount/$totalEligible 张（历史曾完整确认 $histFullySavedCount/$totalEligible 张）';
+      } else if (activeInconclusive) {
+        summaryLine = '本次未能确认（历史曾完整确认 $histFullySavedCount/$totalEligible 张）';
+      } else if (histFullySavedCount == 0 && histMissingMotionCount == 0) {
+        summaryLine = '对方已保存 0/$totalEligible 张';
+      } else {
+        summaryLine = histMissingMotionCount > 0
+            ? '历史曾完整确认 $histFullySavedCount/$totalEligible 张 · $histMissingMotionCount 张实况待确认'
+            : '历史曾完整确认 $histFullySavedCount/$totalEligible 张';
+      }
     }
 
     final deviceTabs = <V124SyncDeviceTabView>[
@@ -749,7 +958,7 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
         V124SyncDeviceTabView(
           deviceId: d.deviceId,
           label: d.displayLabel,
-          confirmedCount: perDeviceConfirmedCounts[d.deviceId] ?? 0,
+          confirmedCount: perDeviceDisplayConfirmedCounts[d.deviceId] ?? 0,
           totalCount: totalEligible,
           isOnline: d.isOnline,
         ),
@@ -787,9 +996,9 @@ class _V124LiveSyncSectionState extends State<V124LiveSyncSection> {
                 connectionLine: connectionLine,
                 nextStepHint: nextStepHint,
                 batchSummaryLine: summaryLine,
-                confirmedPhotoCount: fullySavedCount,
+                confirmedPhotoCount: effectiveFullySavedCount,
                 totalPhotoCount: totalEligible,
-                missingMotionCount: missingMotionCount,
+                missingMotionCount: effectiveMissingMotionCount,
                 lastConfirmedTimeLabel: latestConfirmedAtMs != null
                     ? _formatClock(latestConfirmedAtMs)
                     : null,
