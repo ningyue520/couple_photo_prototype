@@ -354,6 +354,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
   final ScopedPhotoVisibilityNotifier _hiddenSourcePhotoId =
       ScopedPhotoVisibilityNotifier();
   final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
+  int _newSourceKeys = 0;
   final Map<String, GlobalKey> _chapterKeys = <String, GlobalKey>{};
   final GlobalKey _scrollableStageKey = GlobalKey(
     debugLabel: 'album_scrollable_stage',
@@ -1199,7 +1200,18 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
   }
 
   GlobalKey _keyForPhoto(String photoId) {
-    return _itemKeys.putIfAbsent(photoId, GlobalKey.new);
+    return _itemKeys.putIfAbsent(photoId, () {
+      // Sweep in batches after sliver reparenting and disposal have finished.
+      // Pinch capture should not scan every photo visited since page entry.
+      if (++_newSourceKeys == 128) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _newSourceKeys = 0;
+          if (!mounted) return;
+          _itemKeys.removeWhere((_, key) => key.currentContext == null);
+        });
+      }
+      return GlobalKey();
+    });
   }
 
   Rect? _resolveSourceRect(String photoId) {
