@@ -1724,6 +1724,15 @@ void main() {
         VoiceNoteService.instance.testDelegate = delegate;
         addTearDown(() => VoiceNoteService.instance.testDelegate = null);
 
+        const channel = MethodChannel('couple_photo_prototype/storage');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'write') return true;
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
         final interactions = MemoryInteractionStore(useDetailedStorage: false);
         addTearDown(interactions.dispose);
         interactions.setVoiceNote(

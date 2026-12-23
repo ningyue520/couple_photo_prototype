@@ -372,6 +372,8 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       ritualsStore: _ritualsStore,
       pendingCoupleStateLoad: () => _coupleSpaceLoadFuture,
     );
+    _interactionStore.canReadExternalVoiceReferences = () =>
+        _externalVoiceReferencesReady;
     _interactionStore.externalReferencedVoiceFileNamesProvider = () => <String>{
       ..._ritualsStore.allCapsuleVoiceFileNames,
       ..._coupleSpaceStore.allReferencedExchangeVoiceFileNames,
@@ -818,6 +820,14 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     });
   }
 
+  bool get _externalVoiceReferencesReady =>
+      mounted &&
+      !_disposed &&
+      !_isStorageFrozen &&
+      !_ritualsStore.hasUnpersistedChanges &&
+      _coupleSpaceStore.isLoaded &&
+      !_coupleSpaceStore.loadFailed;
+
   bool get _isStorageFrozen =>
       _libraryStore.isStorageFrozen ||
       _interactionStore.isStorageFrozen ||
@@ -874,7 +884,11 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       // 防止加载失败或未就绪导致 mergeEngine 与交换日记语音白名单为空而误删数据。
       final bool coupleWhiteListTrusted =
           _coupleSpaceStore.isLoaded && !_coupleSpaceStore.loadFailed;
-      if (coupleWhiteListTrusted) {
+      if (coupleWhiteListTrusted &&
+          _libraryStore.isLoaded &&
+          !_libraryStore.hasUnpersistedChanges &&
+          _interactionStore.isLoaded &&
+          !_interactionStore.hasUnpersistedChanges) {
         // 3. 延迟孤儿互动对账（合并公开相册、回收站与双人同步引擎照片及别名白名单，防止远端照互动被误清）。
         try {
           final validPhotoIds = <String>{
@@ -888,8 +902,12 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
         } catch (_) {}
 
         if (!mounted || _disposed || _isStorageFrozen) return;
+      }
 
-        // 3.5 孤儿离线语音文件清理（合并公开照片留声、时光胶囊伴信与双人交换日记全部语音引用白名单）。
+      // 3.5 孤儿离线语音文件清理（合并公开照片留声、时光胶囊伴信与双人交换日记全部语音引用白名单）。
+      if (_externalVoiceReferencesReady &&
+          _interactionStore.isLoaded &&
+          !_interactionStore.hasUnpersistedChanges) {
         try {
           final referencedVoiceFiles = <String>{
             ..._interactionStore.allVoiceFileNames,
@@ -909,7 +927,13 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
       try {
         await runLockedDuplicateMaintenanceAndOrphanPurge(
           libraryStore: _libraryStore,
-          shouldContinue: () => mounted && !_disposed && !_isStorageFrozen,
+          shouldContinue: () =>
+              mounted &&
+              !_disposed &&
+              !_isStorageFrozen &&
+              _libraryStore.isLoaded &&
+              !_libraryStore.hasUnpersistedChanges &&
+              !_ritualsStore.hasUnpersistedChanges,
           collectActiveMediaPaths: () async => <String>{
             ..._libraryStore.collectAllActiveMediaPaths(),
             ..._ritualsStore.collectAllReferencedMediaPaths(),
@@ -1303,6 +1327,7 @@ class _CouplePhotoAppState extends State<CouplePhotoApp>
     _ritualsStore.setHiddenPhotoIdsProvider(null);
     _ritualsStore.widgetDeliveryProvider = null;
     _coupleSpaceStore.removeListener(_onWidgetDeliveryChanged);
+    _interactionStore.canReadExternalVoiceReferences = null;
     _interactionStore.externalReferencedVoiceFileNamesProvider = null;
     WidgetsBinding.instance.removeObserver(this);
     if (_ownsCoupleSpaceStore) {

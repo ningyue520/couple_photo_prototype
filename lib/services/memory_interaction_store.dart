@@ -1024,19 +1024,41 @@ class MemoryInteractionStore extends ChangeNotifier {
   /// 用于在单槽 `setVoiceNote` 覆写或 `removeVoiceNote` 时避免误删仍被引用的历史/伴侣语音文件。
   Set<String> Function()? externalReferencedVoiceFileNamesProvider;
 
-  Set<String> _collectReferencedVoiceFileNames({
+  bool Function()? canReadExternalVoiceReferences;
+
+  /// Defer deletion to a later orphan scan if persistence or reference reads fail.
+  Future<void> _releaseVoiceFilesAfterCommit(
+    Set<String> candidates, {
     Set<String>? extraReferenced,
-  }) {
-    final external = externalReferencedVoiceFileNamesProvider?.call();
-    if ((external == null || external.isEmpty) &&
-        (extraReferenced == null || extraReferenced.isEmpty)) {
-      return allVoiceFileNames;
+  }) async {
+    final epoch = _reloadEpoch;
+    if (_disposed || _storageFrozen || _loadFailed) return;
+    try {
+      await flush(forceFullCheckpoint: true);
+      if (epoch != _reloadEpoch ||
+          !_isLoaded ||
+          hasUnpersistedChanges ||
+          lastPersistenceError != null ||
+          canReadExternalVoiceReferences?.call() == false) {
+        return;
+      }
+      final referenced = <String>{
+        ...allVoiceFileNames,
+        ...?externalReferencedVoiceFileNamesProvider?.call(),
+        ...?extraReferenced,
+      };
+      for (final name in candidates) {
+        unawaited(
+          VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
+            name,
+            referencedFileNames: referenced,
+          ),
+        );
+      }
+    } catch (_) {
+      // A missing reference source must never be treated as an empty one.
+      return;
     }
-    return <String>{
-      ...allVoiceFileNames,
-      ...?external,
-      ...?extraReferenced,
-    };
   }
 
   /// 为指定照片挂载或替换离线留声附件，并在旧语音文件无其他引用时异步安全清理。
@@ -1056,13 +1078,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     _scheduleWrite();
     if (previous != null && previous.voiceFileName != note.voiceFileName) {
-      final referenced = _collectReferencedVoiceFileNames();
-      unawaited(
-        VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
-          previous.voiceFileName,
-          referencedFileNames: referenced,
-        ),
-      );
+      unawaited(_releaseVoiceFilesAfterCommit({previous.voiceFileName}));
     }
   }
 
@@ -1081,13 +1097,10 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     _scheduleWrite();
     if (deleteFileIfUnreferenced) {
-      final referenced = _collectReferencedVoiceFileNames(
-        extraReferenced: externalReferencedVoiceFileNames,
-      );
       unawaited(
-        VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
-          removed.voiceFileName,
-          referencedFileNames: referenced,
+        _releaseVoiceFilesAfterCommit(
+          {removed.voiceFileName},
+          extraReferenced: externalReferencedVoiceFileNames,
         ),
       );
     }
@@ -1252,15 +1265,7 @@ class MemoryInteractionStore extends ChangeNotifier {
     }
     _scheduleWrite();
     if (deleteUnreferencedVoiceFiles && removedVoiceFileNames.isNotEmpty) {
-      final referenced = _collectReferencedVoiceFileNames();
-      for (final fileName in removedVoiceFileNames) {
-        unawaited(
-          VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
-            fileName,
-            referencedFileNames: referenced,
-          ),
-        );
-      }
+      unawaited(_releaseVoiceFilesAfterCommit(removedVoiceFileNames));
     }
     return true;
   }
