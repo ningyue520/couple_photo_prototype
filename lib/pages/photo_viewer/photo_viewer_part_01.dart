@@ -63,14 +63,31 @@ extension _PhotoViewerPart01 on _PhotoViewerPageState {
     // 跟随仓库同步最新元数据、移册与删除变化
     final List<LibraryPhotoEntry> synced = <LibraryPhotoEntry>[];
     Map<String, LibraryPhotoEntry>? globalByPhotoId;
+    // Keep single-photo lookups cheap. Index an album only on a repeat
+    // lookup, and only for this revision's reconciliation pass.
+    final byAlbum = <String, Map<String, PhotoItem>?>{};
     for (final entry in sourceEntries) {
       final latestAlbum = widget.libraryStore.albumById(entry.album.albumId);
       if (latestAlbum != null) {
-        final idx = latestAlbum.photos.indexWhere((p) => p.id == entry.photo.id);
-        if (idx >= 0) {
-          synced.add(
-            LibraryPhotoEntry(album: latestAlbum, photo: latestAlbum.photos[idx]),
-          );
+        final albumId = latestAlbum.albumId;
+        final id = entry.photo.id;
+        PhotoItem? match;
+        if (!byAlbum.containsKey(albumId)) {
+          byAlbum[albumId] = null;
+          final index = latestAlbum.photos.indexWhere((p) => p.id == id);
+          if (index >= 0) match = latestAlbum.photos[index];
+        } else {
+          var photos = byAlbum[albumId];
+          if (photos == null) {
+            photos = byAlbum[albumId] = <String, PhotoItem>{};
+            for (final photo in latestAlbum.photos) {
+              photos[photo.id] ??= photo;
+            }
+          }
+          match = photos[id];
+        }
+        if (match != null) {
+          synced.add(LibraryPhotoEntry(album: latestAlbum, photo: match));
           continue;
         }
       }

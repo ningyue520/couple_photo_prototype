@@ -1368,6 +1368,13 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     }
   }
 
+  double _gridStageWidth(AppWindowSpec spec, double width) {
+    if (spec.useLeftNavRail) {
+      return math.max(320.0, width - TabletAlbumSplitView.leftRailWidth);
+    }
+    return spec.isTabletDevice ? math.min(width, spec.contentMaxWidth) : width;
+  }
+
   Future<void> _openViewer(
     AlbumModel album,
     List<PhotoItem> photos,
@@ -1381,39 +1388,29 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final windowSpec = AppWindowSpec.of(context);
-    final tier = _layoutMode == AlbumLayoutMode.editorial
-        ? PhotoDecodeTier.editorialCard
-        : PhotoDecodeTier.microGrid;
-    final double fallbackLogicalW = _layoutMode == AlbumLayoutMode.editorial
-        ? screenWidth * 0.92
-        : screenWidth / 3;
+    final grid = _layoutMode == AlbumLayoutMode.grid;
+    final width = grid ? _gridStageWidth(windowSpec, screenWidth) : screenWidth * 0.92;
+    final columns = grid ? _resolveEffectiveGridColumns(windowSpec) : null;
+    ImageProvider thumbnail(PhotoItem photo) => PhotoImageProviders.stillForTier(
+      photo.assetPath,
+      tier: grid ? PhotoDecodeTier.microGrid : PhotoDecodeTier.editorialCard,
+      logicalScreenWidth: width,
+      devicePixelRatio: dpr,
+      columns: columns,
+      isAnimated: photo.isAnimatedImage,
+      sha256: photo.sha256,
+    );
 
     final entries = <LibraryPhotoEntry>[
       for (final p in photos) LibraryPhotoEntry(album: album, photo: p),
     ];
     final initial = photos[index];
-    final ImageProvider resolvedInitialProvider =
-        initialProvider ??
-        PhotoImageProviders.stillForTier(
-          initial.assetPath,
-          tier: tier,
-          logicalScreenWidth: fallbackLogicalW,
-          devicePixelRatio: dpr,
-          isAnimated: initial.isAnimatedImage,
-          sha256: initial.sha256,
-        );
+    final resolvedInitialProvider = initialProvider ?? thumbnail(initial);
     final thumbProviders = _AlbumLazyThumbProviderMap(
       photos: photos,
       seedPhotoId: initial.id,
       seedProvider: resolvedInitialProvider,
-      resolveFallback: (p) => PhotoImageProviders.stillForTier(
-        p.assetPath,
-        tier: tier,
-        logicalScreenWidth: fallbackLogicalW,
-        devicePixelRatio: dpr,
-        isAnimated: p.isAnimatedImage,
-        sha256: p.sha256,
-      ),
+      resolveFallback: thumbnail,
     );
 
     final handle = PhotoZoomHandle(
@@ -4672,11 +4669,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     final bool isTabletLandscape = windowSpec.useLeftNavRail;
     final bool isTabletPortrait =
         windowSpec.isTabletDevice && !isTabletLandscape;
-    final double stageWidth = isTabletLandscape
-        ? math.max(320.0, screenWidth - TabletAlbumSplitView.leftRailWidth)
-        : (isTabletPortrait
-              ? math.min(screenWidth, windowSpec.contentMaxWidth)
-              : screenWidth);
+    final stageWidth = _gridStageWidth(windowSpec, screenWidth);
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final insets = _gridInsets(windowSpec);
     final leftPad = insets.left;
