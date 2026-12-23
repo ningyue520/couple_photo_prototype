@@ -412,12 +412,11 @@ void main() {
         expect(find.textContaining('保存筛选'), findsNothing);
         expect(find.textContaining('批量导出'), findsNothing);
         expect(find.textContaining('批量制卡'), findsNothing);
-        final postcardBtn = find.textContaining('制卡');
-        if (postcardBtn.evaluate().isNotEmpty) {
-          await tester.tap(postcardBtn.first);
-          await tester.pump();
-          expect(postcardTapped, 1);
-        }
+        final postcardBtn = find.byKey(const Key('v124_mutual_open_postcard_btn'));
+        expect(postcardBtn, findsOneWidget);
+        await tester.tap(postcardBtn);
+        await tester.pump();
+        expect(postcardTapped, 1);
       },
     );
 

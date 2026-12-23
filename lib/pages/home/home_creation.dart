@@ -348,6 +348,9 @@ extension _HomeCreation on _HomeShellPageState {
     String? initialAlbumId,
     bool lockTargetAlbum = false,
   }) async {
+    final guest = GuestShowcaseLockController.instance;
+    if (guest.locked) return;
+    final revision = guest.lockRevision;
     final result = await showLocalMediaPickerPage(
       context,
       theme: theme,
@@ -357,7 +360,7 @@ extension _HomeCreation on _HomeShellPageState {
       enableBackgroundImport: true,
     );
     if (result == null || result.queuedInBackground || result.records.isEmpty ||
-        !mounted || GuestShowcaseLockController.instance.locked) {
+        !mounted || guest.lockRevision != revision) {
       return;
     }
     final store = widget.libraryStore;
@@ -376,16 +379,18 @@ extension _HomeCreation on _HomeShellPageState {
     try {
       await store.addPhotosToAlbum(safeTargetId, result.records);
       if (mounted &&
+          guest.lockRevision == revision &&
           await saveImportedPhotos(
             context,
             store,
             result.records,
             theme: theme,
-          )) {
+          ) &&
+          guest.lockRevision == revision) {
         V3HapticsBridge.trigger('heart_bloom');
       }
     } catch (error) {
-      if (!mounted || GuestShowcaseLockController.instance.locked) return;
+      if (!mounted || guest.lockRevision != revision) return;
       GlassToast.show(
         context,
         _describeTrashFailure(error, fallback: '收录照片失败，请稍后重试'),
@@ -408,6 +413,9 @@ extension _HomeCreation on _HomeShellPageState {
   }
 
   Future<void> _runTodayCaptureScanFlowLocked(AdaptivePhotoTheme theme) async {
+    final guest = GuestShowcaseLockController.instance;
+    if (guest.locked) return;
+    final revision = guest.lockRevision;
     final result = await openTodayCaptureScanPage(
       context,
       theme: theme,
@@ -415,7 +423,7 @@ extension _HomeCreation on _HomeShellPageState {
       initialAlbumId: _resolvePreferredImportAlbumId(),
     );
     if (result == null || result.records.isEmpty || !mounted ||
-        GuestShowcaseLockController.instance.locked) {
+        guest.lockRevision != revision) {
       return;
     }
     final store = widget.libraryStore;
@@ -436,19 +444,20 @@ extension _HomeCreation on _HomeShellPageState {
         safeTargetId,
         result.records,
       );
+      if (!mounted || guest.lockRevision != revision) return;
       if (addedPhotos.isNotEmpty && result.visionByRecordIndex.isNotEmpty) {
         final visionMap =
             <
               String,
               ({List<String> autoTags, int faceCount, int? modelVersion})
             >{};
-        final count = addedPhotos.length < result.records.length
-            ? addedPhotos.length
-            : result.records.length;
-        for (var i = 0; i < count; i++) {
-          final meta = result.visionByRecordIndex[i];
+        final sourceIndices = result.firstRecordIndexByPath();
+        for (final photo in addedPhotos) {
+          final index = sourceIndices[photo.assetPath];
+          if (index == null) continue;
+          final meta = result.visionByRecordIndex[index];
           if (meta == null) continue;
-          visionMap[addedPhotos[i].id] = (
+          visionMap[photo.id] = (
             autoTags: meta.autoTags,
             faceCount: meta.faceCount,
             modelVersion: OfflineVisionService.currentModelVersion,
@@ -459,12 +468,14 @@ extension _HomeCreation on _HomeShellPageState {
         }
       }
       if (mounted &&
+          guest.lockRevision == revision &&
           await saveImportedPhotos(
             context,
             store,
             result.records,
             theme: theme,
-          )) {
+          ) &&
+          guest.lockRevision == revision) {
         V3HapticsBridge.trigger('heart_bloom');
         unawaited(
           OfflineVisionService.instance
@@ -477,7 +488,7 @@ extension _HomeCreation on _HomeShellPageState {
         );
       }
     } catch (error) {
-      if (!mounted || GuestShowcaseLockController.instance.locked) return;
+      if (!mounted || guest.lockRevision != revision) return;
       GlassToast.show(
         context,
         _describeTrashFailure(error, fallback: '导入今日拍摄照片失败，请稍后重试'),
@@ -499,9 +510,12 @@ extension _HomeCreation on _HomeShellPageState {
   }
 
   Future<void> _runQuickCaptureFlowLocked(AdaptivePhotoTheme theme) async {
+    final guest = GuestShowcaseLockController.instance;
+    if (guest.locked) return;
+    final revision = guest.lockRevision;
     final service = MediaImportService.instance;
     final result = await service.capturePhotoDetailed();
-    if (!mounted || GuestShowcaseLockController.instance.locked) return;
+    if (!mounted || guest.lockRevision != revision) return;
     final message = formatImportStatusMessage(result);
     if (message != null) {
       GlassToast.show(
@@ -528,22 +542,24 @@ extension _HomeCreation on _HomeShellPageState {
     }
     if (targetAlbumId == null ||
         store.albumById(targetAlbumId) == null ||
-        !mounted || GuestShowcaseLockController.instance.locked) {
+        !mounted || guest.lockRevision != revision) {
       return;
     }
     try {
       await store.addPhotosToAlbum(targetAlbumId, result.photos);
       if (mounted &&
+          guest.lockRevision == revision &&
           await saveImportedPhotos(
             context,
             store,
             result.photos,
             theme: theme,
-          )) {
+          ) &&
+          guest.lockRevision == revision) {
         V3HapticsBridge.trigger('heart_bloom');
       }
     } catch (error) {
-      if (!mounted || GuestShowcaseLockController.instance.locked) return;
+      if (!mounted || guest.lockRevision != revision) return;
       GlassToast.show(
         context,
         _describeTrashFailure(error, fallback: '保存拍摄照片失败，请稍后重试'),

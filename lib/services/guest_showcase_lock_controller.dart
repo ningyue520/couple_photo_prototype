@@ -17,6 +17,17 @@ import 'voice_note_service.dart';
 class GuestShowcaseLockController extends ChangeNotifier {
   static final instance = GuestShowcaseLockController();
   bool _locked = false;
+  int _lockRevision = 0;
+
+  /// A late owner action stays invalid even if the guest session already ended.
+  int get lockRevision => _lockRevision;
+
+  void _setLocked(bool value) {
+    if (_locked == value) return;
+    _locked = value;
+    _lockRevision++;
+  }
+
   bool _busy = false;
   bool _biometric = false;
   bool _primary = false;
@@ -45,9 +56,9 @@ class GuestShowcaseLockController extends ChangeNotifier {
 
   Future<void> restore() async {
     try {
-      _locked = await _readStatus();
+      _setLocked(await _readStatus());
     } catch (_) {
-      _locked = true;
+      _setLocked(true);
     }
     notifyListeners();
   }
@@ -134,7 +145,7 @@ class GuestShowcaseLockController extends ChangeNotifier {
       _initialId = initialId ?? _photos.first.id;
       if (await _readStatus()) {
         _photos = const [];
-        _locked = true;
+        _setLocked(true);
         notifyListeners();
         return true;
       }
@@ -156,7 +167,7 @@ class GuestShowcaseLockController extends ChangeNotifier {
         await restore();
         return locked;
       }
-      _locked = true;
+      _setLocked(true);
       _vault = vault;
       library.addListener(_prune);
       couple?.addListener(_prune);
@@ -197,7 +208,7 @@ class GuestShowcaseLockController extends ChangeNotifier {
       );
       if (success != true) return false;
       _clear();
-      _locked = false;
+      _setLocked(false);
       notifyListeners();
       return true;
     } catch (_) {

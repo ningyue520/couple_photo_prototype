@@ -44,6 +44,15 @@ class TodayCaptureImportResult {
   final String targetAlbumId;
   final Map<String, ({List<String> autoTags, int faceCount})> visionBySourceUri;
   final Map<int, ({List<String> autoTags, int faceCount})> visionByRecordIndex;
+
+  /// AlbumCrudHelper keeps the first record per path and skips existing items.
+  Map<String, int> firstRecordIndexByPath() {
+    final indices = <String, int>{};
+    for (var i = 0; i < records.length; i++) {
+      indices.putIfAbsent(records[i].path, () => i);
+    }
+    return indices;
+  }
 }
 
 /// 打开「扫描今日拍摄 & AI 智能分类选图」阳光桌面极净页面。

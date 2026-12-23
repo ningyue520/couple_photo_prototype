@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:couple_photo_prototype/pages/home_shell_page.dart';
+import 'package:couple_photo_prototype/pages/today_capture_scan_page.dart';
 import 'package:couple_photo_prototype/services/album_library_store.dart';
+import 'package:couple_photo_prototype/services/media_import_service.dart';
 import 'package:couple_photo_prototype/services/background_import_coordinator.dart';
 import 'package:couple_photo_prototype/services/guest_showcase_lock_controller.dart';
 import 'package:couple_photo_prototype/services/memory_interaction_store.dart';
@@ -32,6 +34,97 @@ void main() {
     for (final channel in [media, storage, vault]) {
       messenger.setMockMethodCallHandler(channel, null);
     }
+  });
+
+  test('today scan retains source tags when a prior record is skipped', () {
+    final result = TodayCaptureImportResult(
+      targetAlbumId: 'album',
+      records: [
+        for (final path in ['a', 'b', 'b'])
+          ImportedPhotoRecord.fromMap({'path': path}, operationId: 'batch'),
+      ],
+      visionByRecordIndex: const {
+        0: (autoTags: ['a'], faceCount: 1),
+        1: (autoTags: ['b'], faceCount: 2),
+        2: (autoTags: ['duplicate'], faceCount: 3),
+      },
+    );
+    final added = AlbumCrudHelper.buildPhotoItemsFromImportedRecords(
+      records: result.records,
+      baseTs: 1,
+      containsPhotoPath: (path) => path == 'a',
+    );
+    final indices = result.firstRecordIndexByPath();
+    final meta = result.visionByRecordIndex[indices[added.single.assetPath]];
+    expect(meta?.autoTags, ['b']);
+    expect(meta?.faceCount, 2);
+    expect(indices['unknown'], isNull);
+  });
+
+  testWidgets('quick capture ignores a result after lock and unlock', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1080, 2340);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+    final pending = Completer<Object?>();
+    var calls = 0;
+    var acknowledgments = 0;
+    messenger.setMockMethodCallHandler(media, (call) async {
+      if (call.method == 'capturePhotoDetailed') {
+        calls++;
+        return pending.future;
+      }
+      if (call.method == 'acknowledgeImport') acknowledgments++;
+      return null;
+    });
+    final library = AlbumLibraryStore(useDetailedStorage: false);
+    final interactions = MemoryInteractionStore();
+    addTearDown(library.dispose);
+    addTearDown(interactions.dispose);
+    await library.load();
+    await interactions.load();
+    library.createAlbum(title: 'Test');
+    await library.flushChanges();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HomeShellPage(
+          libraryStore: library,
+          interactionStore: interactions,
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.byKey(const Key('dock_plus_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.byKey(const Key('plus_action_capture_photo')));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(calls, 1);
+    locked = true;
+    await GuestShowcaseLockController.instance.restore();
+    locked = false;
+    await GuestShowcaseLockController.instance.restore();
+    const path = '/private/user_photos/capture.0.photo';
+    pending.complete({
+      'operationId': 'capture',
+      'status': 'success',
+      'items': [
+        {
+          'index': 0,
+          'record': {'path': path, 'width': 20, 'height': 20},
+        },
+      ],
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(library.containsPhotoPath(path), isFalse);
+    expect(acknowledgments, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 3));
   });
 
   for (final unlockBeforeResult in [false, true]) {
