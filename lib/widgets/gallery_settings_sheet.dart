@@ -359,8 +359,16 @@ class _GallerySettingsSheetContentState
     }
   }
 
-  Future<Set<String>> _collectAllReferencedMediaPaths() =>
-      collectOrphanProtectionPaths(widget.libraryStore, widget.ritualsStore);
+  Future<Set<String>> _collectAllReferencedMediaPaths() async {
+    // Standalone settings must also consult persisted references on each scan.
+    final provided = widget.ritualsStore;
+    final rituals = provided ?? RitualsStore();
+    try {
+      return await collectOrphanProtectionPaths(widget.libraryStore, rituals);
+    } finally {
+      if (provided == null) rituals.dispose();
+    }
+  }
 
   VaultStore? _resolveVaultStore({bool listen = true}) {
     if (widget.vaultStore != null) return widget.vaultStore;
