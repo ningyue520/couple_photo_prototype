@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
 
-import 'package:flutter/rendering.dart' show BoxHitTestResult, RenderProxySliver, SliverHitTestResult, PaintingContext;
+import 'package:flutter/rendering.dart' show BoxHitTestResult, PipelineOwner, RenderSliverGrid, RenderFractionalTranslation, RenderProxySliver, SliverHitTestResult, PaintingContext;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -117,16 +117,33 @@ class AlbumPage extends StatefulWidget {
   State<AlbumPage> createState() => _AlbumPageState();
 }
 
-class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMixin {
+class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
   final _scrollController = _AlbumScrollController();
   _GridFocus? _focus;
+  bool _pinchContact = false;
+  late final _reflow = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 180),
+  );
   late final _rowSettle = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 190),
   );
 
   void _captureFocus(Offset center, int columns) {
+    _pinchContact = true;
+    final previous = _focus;
     _focus = null;
+    if (previous != null && _rowSettle.isAnimating) {
+      final box = _itemKeys[previous.id]?.currentContext?.findRenderObject();
+      if (box is RenderBox && box.attached && box.hasSize &&
+          box.size.contains(box.globalToLocal(center))) {
+        // Preserve the partially settled row when the same photo is grabbed.
+        _rowSettle.stop();
+        _focus = previous;
+        return;
+      }
+    }
     _rowSettle.value = 0;
     if (_scrollController.positions.length != 1) return;
     final stage = _scrollableStageKey.currentContext?.findRenderObject();
@@ -177,14 +194,31 @@ class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMix
 
   void _alignFocus(int columns) {
     final focus = _focus;
-    if (focus == null || _scrollController.positions.length != 1 ||
+    if (focus == null ||
+        (_rowSettle.isAnimating && _rowSettle.status == AnimationStatus.reverse) ||
+        _scrollController.positions.length != 1 ||
         focus.index >= _cachedDisplayPhotos.length ||
         _cachedDisplayPhotos[focus.index].id != focus.id) {
       return;
     }
     final position = _scrollController.position as _AlbumPosition;
     position.pinchTarget = focus.scroll + focus.y(columns) - focus.y(focus.columns);
-    if (!AppMotion.reduceMotionOf(context)) _rowSettle.value = 1;
+    if (AppMotion.reduceMotionOf(context)) return;
+    final stage = _scrollableStageKey.currentContext?.findRenderObject();
+    if (stage is! RenderBox || !stage.hasSize) return;
+    final bounds = stage.localToGlobal(Offset.zero) & stage.size;
+    focus.origins.clear();
+    for (final entry in _itemKeys.entries) {
+      if (entry.key == focus.id) continue;
+      final box = entry.value.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+      final center = box.localToGlobal(box.size.center(Offset.zero));
+      if (center.isFinite && bounds.inflate(box.size.height).contains(center)) {
+        focus.origins[entry.key] = center;
+      }
+    }
+    _rowSettle.value = 1;
+    _reflow.forward(from: 0);
   }
 
   final ScopedPhotoVisibilityNotifier _hiddenSourcePhotoId =
@@ -420,6 +454,7 @@ class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMix
     _chapterDetectThrottleTimer = null;
     _programmaticChapterJumpUnlockTimer?.cancel();
     _programmaticChapterJumpUnlockTimer = null;
+    _reflow.dispose();
     _rowSettle.dispose();
     _scrollController
       ..removeListener(_onScroll)
@@ -3357,10 +3392,14 @@ class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMix
               ? 18.0
               : MediaQuery.paddingOf(context).top +
                   (effectivePinned ? 100.0 : 56.0),
+          onFirstContact: () => _pinchContact = false,
           onPinchStart: (center) => _captureFocus(center, effectiveGridCols),
           onPinchEnd: () {
-            _focus = null;
-            _rowSettle.reverse();
+            // A release can commit a new column count before its first layout.
+            final released = _focus;
+            _rowSettle.reverse().whenCompleteOrCancel(() {
+              if (identical(_focus, released)) _focus = null;
+            });
           },
           onDetentChanged: (nextCols) {
             _alignFocus(nextCols);
@@ -4501,7 +4540,7 @@ class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMix
                     : (syncBadgeTick > 0 ? '已同步' : null),
                 onTap: withSourceKey
                     ? () {
-                        if (_dragSelectController.shouldSuppressTap) return;
+                        if (_pinchContact || _dragSelectController.shouldSuppressTap) return;
                         if (_isReordering) return;
                         if (_isSelecting) {
                           V3HapticsBridge.trigger('light_tap');
@@ -4523,6 +4562,7 @@ class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMix
                 onLongPress: (!withSourceKey || _isReordering)
                     ? null
                     : () {
+                        if (_pinchContact) return;
                         V3HapticsBridge.trigger('light_tap');
                         setState(() {
                           _isSelecting = true;
@@ -4667,7 +4707,17 @@ class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMix
         index: globalIndex,
         child: card,
       );
-      return _focus?.positionTile(globalIndex, effectiveGridCols, _rowSettle, item) ?? item;
+      final focus = _focus;
+      if (focus == null) return item;
+      final origin = focus.origins[photo.id];
+      return focus.positionTile(
+        globalIndex,
+        effectiveGridCols,
+        _rowSettle,
+        origin == null || _reflow.isCompleted
+            ? item
+            : _TileTravel(origin: origin, animation: _reflow, child: item),
+      );
     }
 
     if (album.chapterByDayEnabled &&
@@ -4706,7 +4756,8 @@ class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMix
             ),
           ),
         );
-        final Widget chapterGrid = SliverGrid(
+        final Widget chapterGrid = _AlbumGrid(
+          focalIndex: (_focus?.index ?? -1) - startOffset,
           delegate: SliverChildBuilderDelegate(
             (context, idx) =>
                 buildGridTile(chapter.photos[idx], startOffset + idx),
@@ -4736,7 +4787,8 @@ class _AlbumPageState extends State<AlbumPage> with SingleTickerProviderStateMix
       return slivers;
     }
 
-    final Widget plainGrid = SliverGrid(
+    final Widget plainGrid = _AlbumGrid(
+      focalIndex: _focus?.index ?? -1,
       key: isTabletLandscape ? const Key('split_right_pane_top') : null,
       delegate: SliverChildBuilderDelegate(
         (context, index) => buildGridTile(photos[index], index),

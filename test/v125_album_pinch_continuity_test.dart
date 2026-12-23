@@ -86,11 +86,11 @@ void testAlbumPinch(bool anchored) {
         await tester.pumpAndSettle();
       }
       RenderSliverGrid activeGrid() => find
-          .byType(SliverGrid)
+          .bySubtype<SliverGrid>()
           .evaluate()
           .map((e) => e.renderObject as RenderSliverGrid)
           .firstWhere((g) => g.firstChild != null);
-      final gridFinder = find.byType(SliverGrid).first;
+      final gridFinder = find.bySubtype<SliverGrid>().first;
       int columns() =>
           (tester.widget<SliverGrid>(gridFinder).gridDelegate
                   as SliverGridDelegateWithFixedCrossAxisCount)
@@ -142,6 +142,35 @@ void testAlbumPinch(bool anchored) {
             )
             .first,
       );
+      void checkFocalPaintOrder(String key) {
+        // Other chapters may paint after the focal grid.
+        final layers = tester.layers;
+        final orders = <RenderSliverGrid, Map<String, int>>{};
+        for (final element in find.byType(GalleryPhotoCard).evaluate()) {
+          RenderObject node = element.renderObject!;
+          ContainerLayer? layer;
+          while (node is! RenderSliverGrid) {
+            if (node.isRepaintBoundary) layer = node.debugLayer;
+            node = node.parent!;
+          }
+          if (layer == null) continue;
+          final order = layers.indexOf(layer);
+          if (order < 0) continue;
+          final photo = (element.widget as GalleryPhotoCard).photo;
+          (orders[node] ??= {})[photo.id] = order;
+        }
+        final grid = orders.values.singleWhere((o) => o.containsKey(key));
+        expect(grid.length, greaterThan(1));
+        for (final entry in grid.entries) {
+          if (entry.key == key) continue;
+          expect(
+            entry.value,
+            lessThan(grid[key]!),
+            reason: 'focal tile must paint last',
+          );
+        }
+      }
+
       final image = id == null ? null : imageState(id);
       final a = await tester.startGesture(
         center - const Offset(90, 0),
@@ -175,16 +204,52 @@ void testAlbumPinch(bool anchored) {
         return width();
       }
 
+      Map<String, Offset> neighbours({bool nearbyOnly = true}) {
+        if (id == null) return {};
+        final result = <String, Offset>{};
+        for (final element in find.byType(GalleryPhotoCard).evaluate()) {
+          final key = (element.widget as GalleryPhotoCard).photo.id;
+          final box = element.renderObject as RenderBox;
+          final pos = box.localToGlobal(box.size.center(Offset.zero));
+          if (key != id &&
+              (!nearbyOnly ||
+                  ((pos - center).distance < startWidth * 2.2 &&
+                      (Offset.zero & size).contains(pos)))) {
+            result[key] = pos;
+          }
+        }
+        return result;
+      }
+
+      void checkContinuity(Map<String, Offset> old) {
+        if (id == null) return;
+        final now = neighbours(nearbyOnly: false);
+        final shared = old.keys.where(now.containsKey);
+        expect(shared, isNotEmpty);
+        for (final key in shared) {
+          expect(
+            (now[key]! - old[key]!).distance,
+            lessThan(1),
+            reason: 'neighbour drift $key',
+          );
+        }
+      }
+
       for (final dir in [-1, 1]) {
         if (startCols + dir < min || startCols + dir > min + 2) continue;
         final edge = startCols - min + dir * 0.62;
         final before = await move(edge - dir * 0.0001);
         expect(columns(), startCols);
         if (id != null) expect((point(id) - center).distance, lessThan(1));
+        final previous = neighbours();
         final after = await move(edge + dir * 0.0001);
+        checkContinuity(previous);
         expect(columns(), startCols + dir);
         if (id != null) expect((point(id) - center).distance, lessThan(1));
-        if (id != null) expect(imageState(id), same(image));
+        if (id != null) {
+          expect(imageState(id), same(image));
+          checkFocalPaintOrder(id);
+        }
         expect(after, closeTo(before, 1));
         if (anchored) {
           expect(
@@ -208,10 +273,36 @@ void testAlbumPinch(bool anchored) {
             reason: 'Full-stage flash',
           );
         }
+        final dial = find.byKey(const Key('detent_pinch_dial_overlay'));
+        final label = find.descendant(
+          of: dial,
+          matching: find.text('${columns()}列'),
+        );
+        expect(tester.widget<Text>(label).style!.fontWeight, FontWeight.w600);
+        await tester.pump(const Duration(milliseconds: 64));
+        if (anchored) {
+          final mid = neighbours(nearbyOnly: false);
+          await tester.pump(const Duration(milliseconds: 32));
+          final later = neighbours(nearbyOnly: false);
+          expect(
+            previous.keys.where(mid.containsKey).where(later.containsKey).any((
+              key,
+            ) {
+              final start = previous[key]!;
+              final distance = (mid[key]! - start).distance;
+              return distance > 0.1 &&
+                  (later[key]! - start).distance > distance;
+            }),
+            isTrue,
+            reason: 'neighbours must keep moving before release',
+          );
+        }
         final reverse = edge - dir * 0.24;
         final returning = await move(reverse + dir * 0.0001);
         expect(columns(), startCols + dir);
+        final reversing = neighbours();
         expect(await move(reverse - dir * 0.0001), closeTo(returning, 1));
+        checkContinuity(reversing);
         expect(columns(), startCols);
         if (id != null) expect((point(id) - center).distance, lessThan(1));
       }
@@ -224,6 +315,28 @@ void testAlbumPinch(bool anchored) {
         await a.up();
       }
       await b.up();
+      if (id != null && !cancel) {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        checkFocalPaintOrder(id);
+        final held = point(id);
+        final left = await tester.startGesture(
+          held - const Offset(60, 0),
+          pointer: 3,
+        );
+        final right = await tester.startGesture(
+          held + const Offset(60, 0),
+          pointer: 4,
+        );
+        await tester.pump();
+        expect(
+          (point(id) - held).distance,
+          lessThan(1),
+          reason: 'regrab drift',
+        );
+        await left.cancel();
+        await right.up();
+      }
       await tester.pumpAndSettle();
       expect(columns(), cancel ? startCols : target);
       final native = activeGrid().firstChild!;

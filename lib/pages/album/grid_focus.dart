@@ -60,6 +60,7 @@ class _GridFocus {
     this.scroll,
   );
 
+  final origins = <String, Offset>{};
   final String id;
   final int index;
   final int localIndex;
@@ -111,20 +112,158 @@ class _GridFocus {
     // Keep adjacent tiles intact. Rotate only full slots within this row,
     // then slide the row by the remaining fraction of a slot.
     final length = math.min(count, groupLength - localIndex + col);
+    // Resolve the slot once. Re-rounding it during release teleports a tile.
+    final slots = (shift / stride).round().clamp(-col, length - col - 1);
+    final column = col + delta;
+    final wrapped = (column + slots) % length;
+    final offset = shift + (wrapped - column - slots) * stride;
     return AnimatedBuilder(
       animation: settle,
       child: child,
       builder: (context, tile) {
-        final dx = shift * Curves.easeInCubic.transform(settle.value);
-        final slots = (dx / stride).round().clamp(-col, length - col - 1);
-        final column = col + delta;
-        final wrapped = (column + slots) % length;
-        final offset = delta == 0
-            ? dx
-            : dx + (wrapped - column - slots) * stride;
-        return Transform.translate(offset: Offset(offset, 0), child: tile);
+        final dx = offset * Curves.easeInOutCubic.transform(settle.value);
+        return Transform.translate(offset: Offset(dx, 0), child: tile);
       },
     );
+  }
+}
+
+// The new sliver geometry is available only after layout. Resolve the previous
+// screen centre once before painting, including the corrected scroll offset.
+class _TileTravel extends SingleChildRenderObjectWidget {
+  const _TileTravel({
+    required this.origin,
+    required this.animation,
+    required super.child,
+  });
+  final Offset origin;
+  final Animation<double> animation;
+
+  @override
+  _RenderTileTravel createRenderObject(BuildContext context) =>
+      _RenderTileTravel(origin, animation);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderTileTravel renderObject,
+  ) {
+    renderObject.update(origin, animation);
+  }
+}
+
+class _RenderTileTravel extends RenderFractionalTranslation {
+  _RenderTileTravel(this._origin, this._animation)
+    : super(translation: Offset.zero);
+  Offset _origin;
+  Animation<double> _animation;
+  Offset? _start;
+
+  void update(Offset origin, Animation<double> animation) {
+    if (_animation != animation) {
+      if (attached) _animation.removeListener(markNeedsPaint);
+      _animation = animation;
+      if (attached) _animation.addListener(markNeedsPaint);
+    }
+    if (_origin != origin || _animation.value == 0) _start = null;
+    _origin = origin;
+    markNeedsPaint();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _animation.addListener(markNeedsPaint);
+  }
+
+  @override
+  void detach() {
+    _animation.removeListener(markNeedsPaint);
+    super.detach();
+  }
+
+  double get _remaining =>
+      1 - Curves.easeInOutCubic.transform(_animation.value);
+
+  @override
+  Offset get translation => _painted;
+
+  Offset _painted = Offset.zero;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (_start == null && _remaining > 0 && !size.isEmpty) {
+      final delta = globalToLocal(_origin) - size.center(Offset.zero);
+      _start = Offset(delta.dx / size.width, delta.dy / size.height);
+    }
+    _painted = (_start ?? Offset.zero) * _remaining;
+    super.paint(context, offset);
+  }
+}
+
+// An edge tile can cross the focal tile as its row returns to reading order.
+// Keep the same sliver type throughout the gesture to retain image state.
+class _AlbumGrid extends SliverGrid {
+  const _AlbumGrid({
+    super.key,
+    required super.delegate,
+    required super.gridDelegate,
+    required this.focalIndex,
+  });
+
+  final int focalIndex;
+
+  @override
+  _RenderAlbumGrid createRenderObject(BuildContext context) => _RenderAlbumGrid(
+    childManager: context as SliverMultiBoxAdaptorElement,
+    gridDelegate: gridDelegate,
+    focalIndex: focalIndex,
+  );
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderAlbumGrid renderObject) {
+    super.updateRenderObject(context, renderObject);
+    if (renderObject.focalIndex != focalIndex) {
+      renderObject.focalIndex = focalIndex;
+      renderObject.markNeedsPaint();
+    }
+  }
+}
+
+class _RenderAlbumGrid extends RenderSliverGrid {
+  _RenderAlbumGrid({
+    required super.childManager,
+    required super.gridDelegate,
+    required this.focalIndex,
+  });
+
+  int focalIndex;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (focalIndex < 0 ||
+        firstChild == null ||
+        focalIndex < indexOf(firstChild!) ||
+        focalIndex > indexOf(lastChild!) ||
+        constraints.axisDirection != AxisDirection.down) {
+      return super.paint(context, offset);
+    }
+    RenderBox? focal;
+    Offset? focalOffset;
+    for (var tile = firstChild; tile != null; tile = childAfter(tile)) {
+      final y = childMainAxisPosition(tile);
+      if (y >= constraints.remainingPaintExtent || y + paintExtentOf(tile) <= 0) {
+        continue;
+      }
+      final position = offset + Offset(childCrossAxisPosition(tile), y);
+      if (indexOf(tile) == focalIndex) {
+        focal = tile;
+        focalOffset = position;
+      } else {
+        context.paintChild(tile, position);
+      }
+    }
+    if (focal != null) context.paintChild(focal, focalOffset!);
   }
 }
 

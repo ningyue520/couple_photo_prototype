@@ -457,6 +457,7 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
     this.stepLog2 = DetentPinchMath.defaultStepLog2,
     this.snapHapticCooldownMs = 42,
     this.dialFadeDelay = const Duration(milliseconds: 550),
+    this.onFirstContact,
     this.onPinchStart,
     this.onPinchEnd,
     this.onDetentTransition,
@@ -469,6 +470,7 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
   final List<PinchZoomDetent<T>> detents;
   final T activeValue;
   final ValueChanged<T> onDetentChanged;
+  final VoidCallback? onFirstContact;
   final ValueChanged<Offset>? onPinchStart;
   final VoidCallback? onPinchEnd;
   final DetentPinchStageBuilder<T> builder;
@@ -911,6 +913,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
 
   void _handlePointerDown(PointerDownEvent event) {
     if (!widget.enabled) return;
+    if (_activePointers.isEmpty) widget.onFirstContact?.call();
     _activePointers[event.pointer] = event.position;
 
     if (_activePointers.length >= 2) {
@@ -1508,6 +1511,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
                   child: AnimatedBuilder(
                     animation: _dialVisibilityCtrl,
                     child: _OpticalDetentDialPill<T>(
+                      highlightCommitted: widget.gridLayout != null,
                       key: const Key('detent_pinch_dial_overlay'),
                       theme: widget.theme,
                       progressListenable: _controller.progressListenable,
@@ -1548,7 +1552,10 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
 /// 顶部极净纯色光学变焦刻度浮标：
 /// 第一排呈现有序档位序列（当前高亮档随连续进度平滑过渡），下方为精密微移刻度尺。
 class _OpticalDetentDialPill<T> extends StatelessWidget {
+  final bool highlightCommitted;
+
   const _OpticalDetentDialPill({
+    required this.highlightCommitted,
     super.key,
     required this.theme,
     required this.progressListenable,
@@ -1608,10 +1615,9 @@ class _OpticalDetentDialPill<T> extends StatelessWidget {
                             ),
                           _buildDetentLabel(
                             detents[i].label,
-                            highlight: (1.0 - (continuous - i).abs()).clamp(
-                              0.0,
-                              1.0,
-                            ),
+                            highlight: highlightCommitted
+                                ? (i == progress.committedIndex ? 1.0 : 0.0)
+                                : (1.0 - (continuous - i).abs()).clamp(0.0, 1.0),
                             textScaler: labelTextScaler,
                           ),
                         ],
