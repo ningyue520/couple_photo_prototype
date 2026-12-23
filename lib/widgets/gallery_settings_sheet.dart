@@ -279,13 +279,15 @@ class _GallerySettingsSheetContentState
 
   Future<void> _handlePendingImportReview() async {
     final reviewId = _pendingImportReviewId;
-    if (_busy || reviewId == null || GuestShowcaseLockController.instance.locked) return;
+    final guest = GuestShowcaseLockController.instance;
+    if (_busy || reviewId == null || guest.locked) return;
+    final revision = guest.lockRevision;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AnimatedBuilder(
-        animation: GuestShowcaseLockController.instance,
+        animation: guest,
         builder: (context, child) {
-          if (GuestShowcaseLockController.instance.locked) {
+          if (guest.lockRevision != revision) {
             final route = ModalRoute.of(dialogContext);
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (dialogContext.mounted && route?.isActive == true) {
@@ -311,7 +313,7 @@ class _GallerySettingsSheetContentState
         },
       ),
     );
-    if (!mounted || confirmed != true || GuestShowcaseLockController.instance.locked ||
+    if (!mounted || confirmed != true || guest.lockRevision != revision ||
         _pendingImportReviewId != reviewId) {
       return;
     }
@@ -319,7 +321,7 @@ class _GallerySettingsSheetContentState
     _syncDismissible();
     try {
       final resolved = await widget.backupService.resolvePendingImportReview(reviewId);
-      if (!mounted) return;
+      if (!mounted || guest.lockRevision != revision) return;
       if (!resolved) {
         _showToast('暂时无法完成核实，请稍后重试', icon: Icons.warning_amber_rounded);
         await _refreshPendingImportReview();
@@ -327,7 +329,7 @@ class _GallerySettingsSheetContentState
       }
       await ImportReportHistoryStore.instance.load();
       await _refreshPendingImportReview();
-      if (mounted && !GuestShowcaseLockController.instance.locked) {
+      if (mounted && guest.lockRevision == revision) {
         _showToast('记录已保留，请在导入报告中核对', icon: Icons.check_circle_outline_rounded);
       }
     } finally {

@@ -140,6 +140,26 @@ void main() {
     expect(resolveCalls, 0);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+  testWidgets('lock cycle between frames invalidates the review dialog', (
+    tester,
+  ) async {
+    await openSettings(tester);
+    final entry = find.byKey(const Key('settings_pending_import_review'));
+    await tester.ensureVisible(entry);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    final confirm = find.byKey(const Key('pending_import_review_confirm'));
+    expect(confirm, findsOneWidget);
+    locked = true;
+    await GuestShowcaseLockController.instance.restore();
+    locked = false;
+    await GuestShowcaseLockController.instance.restore();
+    await tester.pumpAndSettle();
+    expect(confirm, findsNothing);
+    expect(resolveCalls, 0);
+    expect(entry, findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
   testWidgets('native refusal retains the review action and records', (
     tester,
   ) async {
