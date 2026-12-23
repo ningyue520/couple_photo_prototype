@@ -1189,4 +1189,125 @@ void main() {
       },
     );
   });
+
+  for (final holdMs in [60, 400]) {
+    testWidgets('outgoing tiles stay continuous after a $holdMs ms hold', (
+      tester,
+    ) async {
+      await _pumpAlbumGrid(tester);
+      final firstId = _pickCenterCardId(tester, modulo: 3, remainder: 1);
+      final firstIndex = int.parse(firstId.substring(1));
+      final secondIndex = firstIndex + 4;
+      final secondId = 'p$secondIndex';
+      final siblingId =
+          'p${secondIndex.isEven ? secondIndex + 1 : secondIndex - 1}';
+      var pointer = 1000;
+
+      Future<(TestGesture, TestGesture)> grab(
+        Offset center,
+        Offset halfSpan,
+      ) async {
+        final first = await tester.startGesture(
+          center - halfSpan,
+          pointer: pointer++,
+        );
+        final second = await tester.startGesture(
+          center + halfSpan,
+          pointer: pointer++,
+        );
+        await tester.pump();
+        return (first, second);
+      }
+
+      Future<void> pumpFrames(int remainingMs) async {
+        while (remainingMs > 0) {
+          final elapsedMs = math.min(remainingMs, 16);
+          await tester.pump(Duration(milliseconds: elapsedMs));
+          remainingMs -= elapsedMs;
+        }
+      }
+
+      final firstCenter = _cardRect(tester, firstId).center;
+      final (firstA, firstB) = await grab(firstCenter, const Offset(90, 0));
+      final halfSpan = _solveDistance(targetZ: 0.20, anchorIndex: 1.0) / 2;
+      await firstA.moveTo(firstCenter - Offset(halfSpan, 0));
+      await firstB.moveTo(firstCenter + Offset(halfSpan, 0));
+      await pumpFrames(16);
+      expect(_gridColumns(tester), 2);
+      await firstA.up();
+      await firstB.up();
+      await tester.pump();
+      await pumpFrames(50);
+
+      final secondBefore = _cardRect(tester, secondId).center;
+      final (secondA, secondB) = await grab(
+        secondBefore + const Offset(20, -30),
+        const Offset(70, 0),
+      );
+      expect(
+        (_cardRect(tester, secondId).center - secondBefore).distance,
+        lessThan(1.0),
+      );
+      await pumpFrames(holdMs);
+
+      final firstBeforeRelease = _cardRect(tester, firstId).center;
+      await secondA.up();
+      await secondB.up();
+      await tester.pump();
+      expect(
+        (_cardRect(tester, firstId).center - firstBeforeRelease).distance,
+        lessThan(1.0),
+        reason: 'Releasing a different row must preserve the earlier tile position.',
+      );
+      await pumpFrames(60);
+
+      final secondBeforeSibling = _cardRect(tester, secondId).center;
+      final (thirdA, thirdB) = await grab(
+        _cardRect(tester, siblingId).center - const Offset(0, 30),
+        const Offset(0, 45),
+      );
+      expect(
+        (_cardRect(tester, secondId).center - secondBeforeSibling).distance,
+        lessThan(1.0),
+        reason: 'Grabbing a sibling must preserve the outgoing tile position.',
+      );
+      await thirdA.cancel();
+      await thirdB.cancel();
+      await tester.pump();
+
+      // Interrupt the same return repeatedly before allowing it to finish.
+      if (holdMs == 400) {
+        for (var i = 0; i < 8; i++) {
+          await pumpFrames(32);
+          final before = _cardRect(tester, secondId).center;
+          final (a, b) = await grab(
+            before - const Offset(0, 25),
+            const Offset(0, 40),
+          );
+          await pumpFrames(32);
+          expect(
+            (_cardRect(tester, secondId).center - before).distance,
+            lessThan(1),
+          );
+          await a.up();
+          await b.up();
+          await tester.pump();
+        }
+      }
+      await tester.pumpAndSettle();
+
+      expect(_gridColumns(tester), 2);
+      for (final id in [firstId, secondId, siblingId]) {
+        final column = int.parse(id.substring(1)) % 2;
+        final rect = _cardRect(tester, id);
+        expect(rect.left, closeTo(16.0 + column * 184.0, 0.5), reason: id);
+        expect(rect.width, closeTo(176.0, 0.5), reason: id);
+      }
+      expect(
+        _cardRect(tester, secondId).top,
+        closeTo(_cardRect(tester, siblingId).top, 0.5),
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
 }

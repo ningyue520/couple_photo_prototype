@@ -199,7 +199,13 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         center.dy.clamp(rect.top, rect.bottom),
       );
       final distance = (nearest - center).distanceSquared;
-      if (distance >= best) continue;
+      if (distance > best) continue;
+      // An independently returning tile can overlap a stationary neighbour.
+      // A repeat grab should stop that return, not select the tile behind it.
+      if (distance == best &&
+          (distance != 0 || _findActiveTileTravel(box)?.isFrozen != true)) {
+        continue;
+      }
       final item = ctx.findAncestorWidgetOfExactType<GridDragSelectItem>();
       if (item == null) continue;
       final point = box.globalToLocal(nearest);
@@ -211,7 +217,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         (point.dy / box.size.height).clamp(0.0, 1.0),
       );
       best = distance;
-      if (best == 0) break;
+      if (best == 0 && _findActiveTileTravel(box)?.isFrozen == true) break;
     }
     if (nearestItem == null || nearestBox == null) {
       if (!_rowSettle.isAnimating) _rowSettle.value = 0;
@@ -3526,14 +3532,19 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
             final released = _focus;
             final int token = ++_rowSettleToken;
             if (released == null) return;
+            final reduceMotion = AppMotion.reduceMotionOf(context);
+            if (reduceMotion) {
+              released.clearFrozenTravel();
+            } else {
+              released.releaseFrozenTravel(this, _rowSettle.duration!);
+            }
             final bool needsSettle =
-                !AppMotion.reduceMotionOf(context) &&
+                !reduceMotion &&
                 released.beginRelease(
                   _pinchProgressListenable?.value,
                   _rowSettle.value,
                 );
             if (!needsSettle) {
-              released.clearFrozenTravel();
               if (!_rowSettle.isAnimating) {
                 _rowSettle.value = 0;
               }
@@ -3556,13 +3567,11 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
               return;
             }
             _rowSettle.value = 1;
-            released.releaseFrozenTravel(_rowSettle);
             unawaited(
               _rowSettle.reverse().then<void>((_) {
                 if (mounted &&
                     token == _rowSettleToken &&
                     identical(_focus, released)) {
-                  released.clearFrozenTravel();
                   _focus = null;
                 }
               }, onError: (_) {}),

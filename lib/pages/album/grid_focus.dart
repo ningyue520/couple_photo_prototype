@@ -96,13 +96,13 @@ class _GridFocus {
   double frozenTravelX;
   double initialTravelY;
 
-  bool get hasFrozenTravel =>
-      frozenTravel != null &&
-      frozenTravel!.isFrozen &&
-      (frozenTravelX.abs() >= 0.25 || initialTravelY.abs() >= 0.25);
-
-  void releaseFrozenTravel(Animation<double> releaseAnim) {
-    frozenTravel?.releaseWith(releaseAnim);
+  // Transfer the remaining offset to the tile. A later focus change must
+  // not cancel its return or restart the old row's animation.
+  void releaseFrozenTravel(TickerProvider vsync, Duration duration) {
+    frozenTravel?.releaseWith(vsync, duration);
+    frozenTravel = null;
+    frozenTravelId = null;
+    frozenTravelX = 0.0;
   }
 
   void clearFrozenTravel() {
@@ -217,7 +217,7 @@ class _GridFocus {
     final double remaining = currentShift(progress, settleValue);
     releaseStartShift = remaining;
     isSettlingRelease = true;
-    return remaining.abs() >= 0.25 || hasFrozenTravel;
+    return remaining.abs() >= 0.25;
   }
 
   bool sameRowAs({
@@ -342,7 +342,7 @@ class _RenderTileTravel extends RenderFractionalTranslation {
   Offset? _start;
   bool _frozen = false;
   Offset _frozenFraction = Offset.zero;
-  Animation<double>? _releaseAnimation;
+  AnimationController? _releaseAnimation;
 
   bool get isFrozen => _frozen;
 
@@ -395,7 +395,7 @@ class _RenderTileTravel extends RenderFractionalTranslation {
   Offset freezeAtCurrentPixelOffset() {
     if (!attached || size.isEmpty) return Offset.zero;
     final Offset frac = currentFraction();
-    _releaseAnimation?.removeListener(markNeedsPaint);
+    _releaseAnimation?.dispose();
     _releaseAnimation = null;
     _frozen = true;
     _frozenFraction = frac;
@@ -404,21 +404,30 @@ class _RenderTileTravel extends RenderFractionalTranslation {
     return Offset(frac.dx * size.width, frac.dy * size.height);
   }
 
-  void releaseWith(Animation<double> releaseAnim) {
-    if (!_frozen || !attached) return;
-    _frozenFraction = currentFraction();
-    if (_releaseAnimation != releaseAnim) {
-      _releaseAnimation?.removeListener(markNeedsPaint);
-      _releaseAnimation = releaseAnim;
-      _releaseAnimation!.addListener(markNeedsPaint);
-    }
-    markNeedsPaint();
+  // Only a tile caught mid-reflow needs its own short-lived clock.
+  void releaseWith(TickerProvider vsync, Duration duration) {
+    if (!_frozen || !attached || _releaseAnimation != null) return;
+    final controller = AnimationController(vsync: vsync, duration: duration);
+    _releaseAnimation = controller;
+    controller.addListener(markNeedsPaint);
+    unawaited(
+      controller.reverse(from: 1).then<void>((_) {
+        if (!identical(_releaseAnimation, controller)) return;
+        _start = Offset.zero;
+        clearFreeze();
+      }),
+    );
+  }
+
+  @override
+  void dispose() {
+    _releaseAnimation?.dispose();
+    _releaseAnimation = null;
+    super.dispose();
   }
 
   void clearFreeze() {
-    if (attached) {
-      _releaseAnimation?.removeListener(markNeedsPaint);
-    }
+    _releaseAnimation?.dispose();
     _releaseAnimation = null;
     _frozen = false;
     _frozenFraction = Offset.zero;
