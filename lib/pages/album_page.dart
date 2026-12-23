@@ -121,6 +121,9 @@ class AlbumPage extends StatefulWidget {
 class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
   final _scrollController = _AlbumScrollController();
   _GridFocus? _focus;
+  // A new contact can own a different row while the previous row is moving.
+  _GridFocus? _settlingRow;
+  final _caughtTiles = <String, _RenderTileTravel>{};
   bool _pinchContact = false;
   int _rowSettleToken = 0;
   ValueListenable<PinchZoomProgress<int>>? _pinchProgressListenable;
@@ -161,7 +164,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
   ) {
     _pinchContact = true;
     ++_rowSettleToken;
-    final previous = _focus;
+    final previous = _rowSettle.isAnimating ? _settlingRow : _focus;
     _focus = null;
     final int detentIndex = _detentIndexForColumns(detents, columns);
     if (_scrollController.positions.length != 1) {
@@ -227,6 +230,13 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     final _RenderTileTravel? activeTravel = _findActiveTileTravel(nearestBox);
     final Offset frozenTravelOffset =
         activeTravel?.freezeAtCurrentPixelOffset() ?? Offset.zero;
+    if (activeTravel != null) {
+      final id = nearestItem.itemKey;
+      _caughtTiles[id] = activeTravel;
+      activeTravel.onThaw = () {
+        if (identical(_caughtTiles[id], activeTravel)) _caughtTiles.remove(id);
+      };
+    }
     final preceding = <int>[];
     var local = nearestItem.index;
     var groupLength = _cachedDisplayPhotos.length;
@@ -254,6 +264,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         _rowSettle.value,
       );
       _rowSettle.stop();
+      _settlingRow = null;
       previous.reanchorInPlace(
         nextId: nearestItem.itemKey,
         nextIndex: nearestItem.index,
@@ -347,6 +358,8 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       settleValue: _rowSettle.value,
     );
     _rowSettle.stop();
+    _settlingRow = null;
+    _caughtTiles.clear();
     _rowSettle.value = 1;
     _reflow.forward(from: 0);
   }
@@ -554,6 +567,8 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         !identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore) ||
         !identical(oldWidget.interactionStore, widget.interactionStore)) {
       _focus = null;
+      _settlingRow = null;
+      _caughtTiles.clear();
       _cachedLibRev = -1;
       _cachedIntRev = -1;
       _cachedAlbumRef = null;
@@ -3576,9 +3591,11 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
               }
               return;
             }
+            _settlingRow = released;
             _rowSettle.value = 1;
             unawaited(
               _rowSettle.reverse().then<void>((_) {
+                if (identical(_settlingRow, released)) _settlingRow = null;
                 if (mounted &&
                     token == _rowSettleToken &&
                     identical(_focus, released)) {
@@ -4897,6 +4914,10 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         index: globalIndex,
         child: card,
       );
+      final caught = _caughtTiles[photo.id];
+      if (caught != null && caught.isFrozen) {
+        return _TileTravel(origin: caught._origin, animation: _reflow, child: item);
+      }
       final focus = _focus;
       final progressListenable = _pinchProgressListenable;
       final rowMotion = _rowMotionListenable;

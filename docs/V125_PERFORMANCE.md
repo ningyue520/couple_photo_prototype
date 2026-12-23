@@ -32,3 +32,13 @@ The adjacent provider differed in all 18 samples. Gate drag work, share
 grid providers, index repeated album lookups locally, and test stale key
 retention. Keep original quality and gesture timing. The review package
 includes probe.dart, gallery.py, stats.py and the raw S5 records.
+
+## Additional acceptance evidence from the independent review
+
+Five new Google cases failed identically on 1fe7b52 and 7153960. Rebuilding
+a caught tile lost 95.89 px. A second release moved the old row 56.04 px,
+and returning to it drifted 31.59 px. Preserve the actual settling row owner
+separately from the latest contact. Keep caught travel attached by photo ID
+until release, replacement, or disposal. Do not keep obsolete album data.
+Replay all five original cases and prior trajectory, teardown and pinch gates,
+then repeat the device probe. Isolate this fix for comparison with stage 4.

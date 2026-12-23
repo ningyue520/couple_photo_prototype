@@ -343,6 +343,7 @@ class _RenderTileTravel extends RenderFractionalTranslation {
   bool _frozen = false;
   Offset _frozenFraction = Offset.zero;
   AnimationController? _releaseAnimation;
+  VoidCallback? onThaw;
 
   bool get isFrozen => _frozen;
 
@@ -421,12 +422,13 @@ class _RenderTileTravel extends RenderFractionalTranslation {
 
   @override
   void dispose() {
-    _releaseAnimation?.dispose();
-    _releaseAnimation = null;
+    clearFreeze();
     super.dispose();
   }
 
   void clearFreeze() {
+    onThaw?.call();
+    onThaw = null;
     _releaseAnimation?.dispose();
     _releaseAnimation = null;
     _frozen = false;
