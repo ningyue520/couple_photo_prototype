@@ -156,25 +156,28 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
           box.hasSize &&
           box.size.contains(box.globalToLocal(center)) &&
           _scrollController.positions.length == 1) {
-        // 半归位期间重新捏住同一张照片：按当前实际残余偏移与真实滚动位原地重锚，
-        // 避免取消旧动画时清空 _focus，也保证后续再次跨档 0 跳位。
+        // 半归位期间重新捏住同一张照片：原地重锚已有焦点实例且不修改 _rowSettle.value，
+        // 保证 50ms/105ms/任意时刻再捏原图 0 rebuild、0 跳变，且后续跨档持续锚定。
         final double remainingDx = previous.currentShift(
           _pinchProgressListenable?.value,
           _rowSettle.value,
         );
         _rowSettle.stop();
-        _rowSettle.value = 1;
-        _focus = previous.reanchor(
+        previous.reanchorInPlace(
           nextColumns: columns,
           nextDetentIndex: detentIndex,
           nextScroll: _scrollController.offset,
           remainingDx: remainingDx,
         );
+        _focus = previous;
         return;
       }
     }
-    _rowSettle.stop();
-    _rowSettle.value = 0;
+    // 换捏另一张照片时，若旧焦点行仍在平滑归位，保持其继续平滑收尾而非突兀归零，
+    // 仅在真正发生下一次跨档重建时才重置 _rowSettle。
+    if (!_rowSettle.isAnimating) {
+      _rowSettle.value = 0;
+    }
     if (_scrollController.positions.length != 1) return;
     final stage = _scrollableStageKey.currentContext?.findRenderObject();
     if (stage is! RenderBox || !stage.hasSize) return;
@@ -243,7 +246,8 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     final focus = _focus;
     if (focus == null ||
         (_rowSettle.isAnimating &&
-            _rowSettle.status == AnimationStatus.reverse) ||
+            _rowSettle.status == AnimationStatus.reverse &&
+            focus.isSettlingRelease) ||
         _scrollController.positions.length != 1 ||
         focus.index >= _cachedDisplayPhotos.length ||
         _cachedDisplayPhotos[focus.index].id != focus.id) {
@@ -272,6 +276,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       progress: _pinchProgressListenable?.value,
       settleValue: _rowSettle.value,
     );
+    _rowSettle.stop();
     _rowSettle.value = 1;
     _reflow.forward(from: 0);
   }

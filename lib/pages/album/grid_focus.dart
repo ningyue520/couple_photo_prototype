@@ -73,9 +73,9 @@ class _GridFocus {
   final int groupLength;
   final List<int> precedingCounts;
   final Offset fraction;
-  final double width;
-  final int columns;
-  final double scroll;
+  double width;
+  int columns;
+  double scroll;
 
   int activeColumns;
   int activeDetentIndex;
@@ -106,6 +106,27 @@ class _GridFocus {
     return (localIndex % count) * (w + gap) + fraction.dx * w;
   }
 
+  /// 计算目标列数 [count] 保持态下的「焦点可追踪安全包络」水平偏移：
+  /// 在严格保持原始阅读顺序、不重复照片、不拉伸变形的前提下，
+  /// 尽量向 0 收拢以消减留白，但始终确保原始双指焦点水平坐标稳稳落在焦点照片主体内部
+  /// （距左右边缘各留至少 18% 格宽），杜绝极端边缘列（如 3 列最右 → 2 列最左）焦点逃跑换图。
+  double _safeHeldShiftFor(int count) {
+    if (activeShift.abs() < 0.01) return 0.0;
+    final double w = tileWidth(count);
+    final double nativeLeft = (localIndex % count) * (w + gap);
+    final double nativeRight = nativeLeft + w;
+    final double anchorX = x(count) + activeShift;
+    final double margin = w * 0.18;
+    final double minSafe = anchorX - (nativeRight - margin);
+    final double maxSafe = anchorX - (nativeLeft + margin);
+    if (minSafe > maxSafe) return activeShift;
+    final double target = 0.0.clamp(minSafe, maxSafe);
+    if (activeShift > 0.0) {
+      return target.clamp(0.0, activeShift);
+    }
+    return target.clamp(activeShift, 0.0);
+  }
+
   double pinchWeightFor(PinchZoomProgress<int>? progress) {
     if (activeShift.abs() < 0.01) return 0.0;
     if (progress == null || entryDirection == 0) return 1.0;
@@ -114,13 +135,13 @@ class _GridFocus {
     final double edge = entryContinuousIndex;
     if (entryDirection < 0) {
       // 放大跨档（如 3->2）：在临界点与反向迟滞带保持 100% 焦点补偿，
-      // 继续张开趋近目标原生列宽时通过 smoothstep 平滑消化横向残差，消除保持留白。
+      // 继续张开趋近目标原生列宽时通过 smoothstep 平滑收拢至安全包络偏移。
       if (z >= edge) return 1.0;
       final double span = math.max(0.05, edge - target);
       final double u = ((edge - z) / span).clamp(0.0, 1.0);
       return 1.0 - (u * u * (3.0 - 2.0 * u));
     } else {
-      // 缩小跨档（如 3->4）：同理在临界带保持 100% 精准锚定，趋近目标档时平滑收口。
+      // 缩小跨档（如 3->4）：同理在临界带保持 100% 精准锚定，趋近目标档时平滑收拢。
       if (z <= edge) return 1.0;
       final double span = math.max(0.05, target - edge);
       final double u = ((z - edge) / span).clamp(0.0, 1.0);
@@ -132,7 +153,10 @@ class _GridFocus {
     if (isSettlingRelease) {
       return releaseStartShift * Curves.easeOutCubic.transform(settleValue);
     }
-    return activeShift * pinchWeightFor(progress);
+    if (activeShift.abs() < 0.01) return 0.0;
+    final double weight = pinchWeightFor(progress);
+    final double heldTarget = _safeHeldShiftFor(activeColumns);
+    return heldTarget + (activeShift - heldTarget) * weight;
   }
 
   void onColumnsChanged({
@@ -168,25 +192,25 @@ class _GridFocus {
     return remaining.abs() >= 0.25;
   }
 
-  _GridFocus reanchor({
+  /// 在原地重锚已有焦点实例：无需 setState 重建或重置 _rowSettle.value，
+  /// 彻底避免半归位期间（如 50ms / 105ms）再捏原图时旧 AnimatedBuilder 跳变。
+  void reanchorInPlace({
     required int nextColumns,
     required int nextDetentIndex,
     required double nextScroll,
     required double remainingDx,
   }) {
-    return _GridFocus(
-      id,
-      index,
-      localIndex,
-      groupLength,
-      precedingCounts,
-      fraction,
-      tileWidth(nextColumns),
-      nextColumns,
-      nextScroll,
-      initialDetentIndex: nextDetentIndex,
-      initialShift: remainingDx,
-    );
+    width = tileWidth(nextColumns);
+    columns = nextColumns;
+    scroll = nextScroll;
+    activeColumns = nextColumns;
+    activeDetentIndex = nextDetentIndex;
+    activeShift = remainingDx;
+    entryContinuousIndex = nextDetentIndex.toDouble();
+    entryDirection = 0;
+    isSettlingRelease = false;
+    releaseStartShift = 0.0;
+    origins.clear();
   }
 
   Widget positionTile(

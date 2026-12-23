@@ -236,7 +236,11 @@ class DetentPinchMath {
     return limit * (1.0 - math.exp(-overshoot / limit));
   }
 
-  /// 将双指实时距离映射为连续刻度坐标 `z`（偏置对数无死区映射 + 按屏幕尺度归一化 + 两端橡胶阻尼）。
+  /// 将双指实时距离映射为连续刻度坐标 `z`（含按屏幕尺度归一化的像素位移加权与两端橡胶阻尼）。
+  ///
+  /// - 默认（`directTracking: false`）保持原有时间线映射，确保首页与其他调用方行为 100% 不变；
+  /// - `directTracking: true` 供画册网格使用，消除初段 `0.32..1.0` 起步迟滞与回程粘滞坑，
+  ///   保持全行程路径无关与正反向对称跟手。
   static double computeContinuousIndex({
     required double anchorIndex,
     required double startDistance,
@@ -244,17 +248,24 @@ class DetentPinchMath {
     required int maxIndex,
     double stepLog2 = defaultStepLog2,
     double referenceSpanPx = 180.0,
+    bool directTracking = false,
   }) {
+    final double safeStart = math.max(minAnchorDistance, startDistance);
+    final double safeCurrent = math.max(12.0, currentDistance);
+    final double ratio = safeCurrent / safeStart;
+    final double log2Ratio = math.log(ratio) / math.ln2;
+
     final double safeSpan = math.max(120.0, referenceSpanPx);
     final double pixelNorm = safeSpan / 180.0;
-    // 偏置对数基底：消除近指距微抖斜率爆炸，同时保证全行程 100% 路径无关、零起步迟滞、零反向泥潭。
-    final double distanceFloor = 38.0 * (0.65 + 0.35 * pixelNorm);
-    final double safeStart =
-        math.max(minAnchorDistance, startDistance) + distanceFloor;
-    final double safeCurrent = math.max(12.0, currentDistance) + distanceFloor;
-    final double log2Ratio = math.log(safeCurrent / safeStart) / math.ln2;
 
-    final double deltaDetents = -log2Ratio / stepLog2;
+    final double pixelDelta = (safeCurrent - safeStart).abs();
+    final double pixelWeight = directTracking
+        ? 1.0
+        : 0.32 + 0.68 * (pixelDelta / (42.0 * pixelNorm)).clamp(0.0, 1.0);
+    final double linearAssist = ((safeStart - safeCurrent) / safeSpan) * 0.24;
+
+    final double deltaDetents =
+        (-log2Ratio / stepLog2) * pixelWeight + linearAssist;
     final double raw = anchorIndex + deltaDetents;
 
     if (raw < 0.0) {
@@ -871,12 +882,23 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     _emitHaptic(HapticCue.boundaryThud);
   }
 
+  static const double _albumMaxPanX = 44.0;
+  static const double _albumMaxPanY = 56.0;
+
   static double _softClamp(double value, double maxAbs) {
     if (maxAbs <= 0.0) return 0.0;
     final double x = value / maxAbs;
     // tanh(x) = (e^(2x) - 1) / (e^(2x) + 1)，在 0 处斜率为 1.0，平滑收敛无撞墙感。
     final double e2x = math.exp((2.0 * x).clamp(-16.0, 16.0));
     return maxAbs * ((e2x - 1.0) / (e2x + 1.0));
+  }
+
+  /// `_softClamp` 的精确逆映射：`atanh(y / M) * M`，确保重锚与半途接管后
+  /// 零增量不发生二次压缩反跳。
+  static double _invSoftClamp(double clampedValue, double maxAbs) {
+    if (maxAbs <= 0.0) return 0.0;
+    final double u = (clampedValue / maxAbs).clamp(-0.9999, 0.9999);
+    return 0.5 * maxAbs * math.log((1.0 + u) / (1.0 - u));
   }
 
   void _resetVelocitySamples(int timeUs, double z) {
@@ -1151,22 +1173,39 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
               committedIndex: safeCommitted,
               continuousIndex: _anchorContinuousIndex,
             );
+      Offset initialDisplayTranslation = Offset.zero;
       if (resumingFromSettle && !reduceMotion) {
         if (_isAlbumGridMode) {
-          // 归位半途接管：按矩阵代数等价公式转换焦点与平移，保证全屏像素 0 跳变无缝衔接。
+          // 归位半途接管：按矩阵代数等价公式转换焦点与平移，并用逆软限幅保存线性基底，
+          // 保证接管瞬间及后续零增量移动 0 跳变、不二次压缩。
           final renderObj = context.findRenderObject();
           if (renderObj is RenderBox && renderObj.hasSize) {
             final Offset oldFocalPx = prev.focalAlignment.alongSize(
               renderObj.size,
             );
             final Offset newFocalPx = focalAlign.alongSize(renderObj.size);
-            _pinchBaseTranslation =
+            initialDisplayTranslation =
                 prev.focalTranslation +
                 (oldFocalPx - newFocalPx) * (1.0 - initialScale);
           } else {
-            _pinchBaseTranslation = prev.focalTranslation;
+            initialDisplayTranslation = prev.focalTranslation;
           }
+          initialDisplayTranslation = Offset(
+            initialDisplayTranslation.dx.clamp(
+              -_albumMaxPanX * 0.995,
+              _albumMaxPanX * 0.995,
+            ),
+            initialDisplayTranslation.dy.clamp(
+              -_albumMaxPanY * 0.995,
+              _albumMaxPanY * 0.995,
+            ),
+          );
+          _pinchBaseTranslation = Offset(
+            _invSoftClamp(initialDisplayTranslation.dx, _albumMaxPanX),
+            _invSoftClamp(initialDisplayTranslation.dy, _albumMaxPanY),
+          );
         } else {
+          initialDisplayTranslation = prev.focalTranslation;
           _pinchBaseTranslation = prev.focalTranslation;
         }
       } else {
@@ -1194,8 +1233,12 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
           isSettling: false,
           continuousIndex: _anchorContinuousIndex,
           focalAlignment: focalAlign,
-          focalTranslation: _pinchBaseTranslation,
+          focalTranslation: initialDisplayTranslation,
           visualScale: initialScale,
+          boundaryTension: DetentPinchMath.computeBoundaryTension(
+            continuousIndex: _anchorContinuousIndex,
+            maxIndex: _maxIndex,
+          ),
         ),
       );
       _showOpticalDial();
@@ -1372,6 +1415,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       maxIndex: _maxIndex,
       stepLog2: widget.stepLog2,
       referenceSpanPx: _referenceSpanPxForViewport(),
+      directTracking: _isAlbumGridMode,
     );
 
     // 计算平滑残余速度矢量（档 / 秒）
@@ -1467,8 +1511,14 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
         ? Offset.zero
         : (_isAlbumGridMode
               ? Offset(
-                  _softClamp(_pinchBaseTranslation.dx + rawDrift.dx * 0.62, 44.0),
-                  _softClamp(_pinchBaseTranslation.dy + rawDrift.dy * 0.68, 56.0),
+                  _softClamp(
+                    _pinchBaseTranslation.dx + rawDrift.dx * 0.62,
+                    _albumMaxPanX,
+                  ),
+                  _softClamp(
+                    _pinchBaseTranslation.dy + rawDrift.dy * 0.68,
+                    _albumMaxPanY,
+                  ),
                 )
               : Offset(
                   (_pinchBaseTranslation.dx + rawDrift.dx * 0.24).clamp(
@@ -1514,7 +1564,13 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       final current = _controller.progress;
       _pinchStartDistance = math.max(DetentPinchMath.minAnchorDistance, dist);
       _pinchStartCenter = center;
-      _pinchBaseTranslation = current.focalTranslation;
+      // 反解回未限幅线性基底，避免重锚后再次经过 _softClamp 造成反跳。
+      _pinchBaseTranslation = _isAlbumGridMode
+          ? Offset(
+              _invSoftClamp(current.focalTranslation.dx, _albumMaxPanX),
+              _invSoftClamp(current.focalTranslation.dy, _albumMaxPanY),
+            )
+          : current.focalTranslation;
       _pinchAnchorFocal = current.focalAlignment;
       _anchorContinuousIndex = current.continuousIndex;
       _resetVelocitySamples(
@@ -1613,18 +1669,22 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     if (isCancel) {
       releaseVelocity = 0.0;
     } else if (_isAlbumGridMode) {
+      final double remainingDist =
+          (targetIdx.toDouble() - current.continuousIndex).abs();
       final double settleDir = (targetIdx.toDouble() - current.continuousIndex)
           .sign;
-      if (isBoundaryRebound) {
-        // 越界回弹：截断继续指向边界外的冲量，仅允许温和内收初速度。
-        releaseVelocity = (effectiveReleaseVel * settleDir > 0.0)
-            ? effectiveReleaseVel.clamp(-2.5, 2.5)
-            : 0.0;
-      } else if (effectiveReleaseVel * settleDir > 0.0) {
-        // 顺势落槽：承接同向手势动量并合理限幅，避免突然加速或急停。
-        releaseVelocity = effectiveReleaseVel.clamp(-4.5, 4.5);
+      // 基于临界/过阻尼弹簧较小衰减特征根约束相对剩余距离的最大初速度：
+      // 数学保证 |v0| <= 0.9 * r1 * d 时任意快速松手均严格单调收敛、零过冲回弹。
+      final double maxNoOvershootVel =
+          (isBoundaryRebound ? 11.5 : 13.5) * remainingDist;
+      final double velCap = math.min(
+        isBoundaryRebound ? 2.5 : 4.5,
+        maxNoOvershootVel,
+      );
+      if (effectiveReleaseVel * settleDir > 0.0) {
+        releaseVelocity = effectiveReleaseVel.clamp(-velCap, velCap);
       } else {
-        // 反向速度归零：让临界阻尼弹簧单调平稳收口，零反冲、零二次回弹。
+        // 反向或越界外向初速度归零：让弹簧立即单调平稳收口。
         releaseVelocity = 0.0;
       }
     } else {

@@ -40,6 +40,7 @@ double _solveDistance({
   double startDistance = 180.0,
   double referenceSpanPx = 180.0,
   int maxIndex = 2,
+  bool directTracking = true,
 }) {
   var lo = 16.0;
   var hi = 460.0;
@@ -51,6 +52,7 @@ double _solveDistance({
       currentDistance: mid,
       maxIndex: maxIndex,
       referenceSpanPx: referenceSpanPx,
+      directTracking: directTracking,
     );
     if (z > targetZ) {
       lo = mid;
@@ -222,8 +224,26 @@ void main() {
     );
   });
 
-  group('P0-1: Direct tracking, reversal symmetry and pan continuity', () {
-    test('shifted-log mapping removes start deadzone and reversal pit', () {
+  group('P0-1: Direct tracking, reversal symmetry, timeline preservation and pan continuity', () {
+    test('default timeline mapping preserves 14f0e53 fixed-distance detent switching while album directTracking removes start deadzone', () {
+      // 1) 固定指距回归：首页时间线默认映射（directTracking: false）100 → 55 必须与 14f0e53 完全一致（z≈2.935 -> idx=3 月）
+      final timelineZ = DetentPinchMath.computeContinuousIndex(
+        anchorIndex: 1.0,
+        startDistance: 100.0,
+        currentDistance: 55.0,
+        maxIndex: 4,
+      );
+      expect(timelineZ, closeTo(2.935, 0.002));
+      expect(
+        DetentPinchMath.resolveCommittedIndex(
+          currentCommitted: 1,
+          continuousIndex: timelineZ,
+          maxIndex: 4,
+        ),
+        3,
+      );
+
+      // 2) 画册直觉跟手映射（directTracking: true）：消除起步 0.32 迟滞与回程粘滞坑
       for (final span in <double>[180.0, 360.0]) {
         double zAt(double d) => DetentPinchMath.computeContinuousIndex(
           anchorIndex: 1.0,
@@ -231,6 +251,7 @@ void main() {
           currentDistance: d,
           maxIndex: 2,
           referenceSpanPx: span,
+          directTracking: true,
         );
         final startGain = (zAt(190.0) - zAt(180.0)).abs();
         final midGain = (zAt(240.0) - zAt(230.0)).abs();
@@ -244,6 +265,104 @@ void main() {
         expect(nearStartGain, greaterThan(midGain));
       }
     });
+
+    testWidgets(
+      'non-grid timeline stage preserves 14f0e53 fixed-distance gesture switching (100 -> 55 reaches detent 3)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(392, 800);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        const timelineDetents = <PinchZoomDetent<int>>[
+          PinchZoomDetent<int>(value: 0, label: '2列', visualColumns: 2.0),
+          PinchZoomDetent<int>(value: 1, label: '3列', visualColumns: 3.0),
+          PinchZoomDetent<int>(value: 2, label: '4列', visualColumns: 4.0),
+          PinchZoomDetent<int>(value: 3, label: '月', visualColumns: 5.5),
+          PinchZoomDetent<int>(value: 4, label: '年', visualColumns: 8.0),
+        ];
+        final ctrl = DetentPinchZoomController<int>(
+          detents: timelineDetents,
+          initialIndex: 1,
+        );
+        addTearDown(ctrl.dispose);
+        var active = 1;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) => SizedBox(
+                  width: 392,
+                  height: 800,
+                  child: DetentPinchZoomStage<int>(
+                    theme: _stage4Theme(),
+                    controller: ctrl,
+                    detents: timelineDetents,
+                    activeValue: active,
+                    // 首页时间线不传 gridLayout：必须保留 14f0e53 原映射
+                    onDetentChanged: (v) => setState(() => active = v),
+                    builder: (_, _, _) => const SizedBox.expand(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        final a = await tester.startGesture(const Offset(146, 400), pointer: 90);
+        final b = await tester.startGesture(const Offset(246, 400), pointer: 91);
+        await tester.pump();
+        // 固定指距 100 -> 55（不以新映射反推）
+        await a.moveTo(const Offset(168.5, 400));
+        await b.moveTo(const Offset(223.5, 400));
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(ctrl.progress.continuousIndex, closeTo(2.935, 0.02));
+        expect(active, 3, reason: '首页时间线手势 100->55 必须维持切到第 3 档（月）');
+
+        await a.up();
+        await b.up();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 900));
+      },
+    );
+
+    testWidgets(
+      'panning 80px then third finger down/up re-anchors with zero bounceback on tiny move',
+      (tester) async {
+        await _pumpAlbumGrid(tester, size: const Size(392, 800));
+        final id = _pickCenterCardId(tester, modulo: 3, remainder: 1);
+        final c = _cardRect(tester, id).center;
+        final a = await tester.startGesture(c - const Offset(90, 0), pointer: 1);
+        final b = await tester.startGesture(c + const Offset(90, 0), pointer: 2);
+        await tester.pump();
+        await a.moveBy(const Offset(0, 80));
+        await b.moveBy(const Offset(0, 80));
+        await tester.pump(const Duration(milliseconds: 200));
+        final before = _cardRect(tester, id).center;
+
+        final third = await tester.startGesture(
+          c + const Offset(30, 20),
+          pointer: 3,
+        );
+        await tester.pump();
+        await third.up();
+        await tester.pump();
+
+        // 原两指仅向下微移 0.1px：不得因双重软限幅发生向上反跳
+        await a.moveBy(const Offset(0, 0.1));
+        await b.moveBy(const Offset(0, 0.1));
+        await tester.pump(const Duration(milliseconds: 16));
+        final after = _cardRect(tester, id).center;
+        expect((after - before).distance, lessThan(1.0));
+        expect(after.dy, greaterThanOrEqualTo(before.dy - 0.01));
+
+        await a.cancel();
+        await b.cancel();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 900));
+      },
+    );
 
     testWidgets(
       'panning focal center while zooming follows positively and never jumps across detent threshold',
@@ -443,6 +562,104 @@ void main() {
         await tester.pump(const Duration(milliseconds: 900));
       },
     );
+
+    testWidgets(
+      'fast release close to target (no pause) settles monotonically without overshooting target',
+      (tester) async {
+        final ctrl = DetentPinchZoomController<int>(
+          detents: _phoneDetents,
+          initialIndex: 1,
+        );
+        addTearDown(ctrl.dispose);
+        var active = 3;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: StatefulBuilder(
+                builder: (context, setState) => SizedBox(
+                  width: 392,
+                  height: 800,
+                  child: DetentPinchZoomStage<int>(
+                    theme: _stage4Theme(),
+                    controller: ctrl,
+                    detents: _phoneDetents,
+                    activeValue: active,
+                    gridLayout: (
+                      spacing: 8,
+                      horizontalInsets: 32,
+                      maxWidth: double.infinity,
+                    ),
+                    onDetentChanged: (v) => setState(() => active = v),
+                    builder: (_, _, _) => const SizedBox.expand(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        const focusCenter = Offset(196, 260);
+        final dMid = _solveDistance(
+          targetZ: 1.78,
+          anchorIndex: 1.0,
+          startDistance: 220.0,
+        );
+        final dNear = _solveDistance(
+          targetZ: 1.96,
+          anchorIndex: 1.0,
+          startDistance: 220.0,
+        );
+        final p1 = await tester.startGesture(
+          focusCenter - const Offset(110, 0),
+          pointer: 14,
+        );
+        final p2 = await tester.startGesture(
+          focusCenter + const Offset(110, 0),
+          pointer: 15,
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+        await p1.moveTo(
+          focusCenter - Offset(dMid / 2, 0),
+          timeStamp: const Duration(milliseconds: 16),
+        );
+        await p2.moveTo(
+          focusCenter + Offset(dMid / 2, 0),
+          timeStamp: const Duration(milliseconds: 16),
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+        await p1.moveTo(
+          focusCenter - Offset(dNear / 2, 0),
+          timeStamp: const Duration(milliseconds: 32),
+        );
+        await p2.moveTo(
+          focusCenter + Offset(dNear / 2, 0),
+          timeStamp: const Duration(milliseconds: 32),
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+
+        // 紧贴 2.0 且携带高速正向动量直接不停顿松手
+        final startZ = ctrl.progress.continuousIndex;
+        expect(startZ, greaterThan(1.90));
+        expect(startZ, lessThan(2.0));
+        await p1.up(timeStamp: const Duration(milliseconds: 33));
+        await p2.up(timeStamp: const Duration(milliseconds: 33));
+        await tester.pump();
+
+        var prevZ = startZ;
+        var maxZ = startZ;
+        for (var i = 0; i < 20; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          final z = ctrl.progress.continuousIndex;
+          expect(z, greaterThanOrEqualTo(prevZ - 0.0005), reason: '归位必须单调');
+          prevZ = z;
+          maxZ = math.max(maxZ, z);
+        }
+        expect(maxZ, lessThanOrEqualTo(2.001), reason: '紧贴目标高速松手不得过冲越界再回弹');
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 900));
+      },
+    );
   });
 
   group('P0-3: Focal-row blank elimination without breaking order or focus', () {
@@ -530,23 +747,57 @@ void main() {
               reason: '照片宽度一致，无拉伸变形',
             );
           }
-          // 对比相邻完整行的左右边界，焦点行零留白！
+          // 对比相邻完整行的左右边界：
+          // 1) 焦点可追踪铁律：双指原始中心 startCenter.dx 必须稳稳落在焦点照片主体核心区内，绝不逃跑换图；
+          // 2) 留白在焦点安全包络内收敛至几何最小下界（严格小于旧版全额补偿留白）。
+          final focalHeldRect = _cardRect(tester, focalId);
+          expect(
+            startCenter.dx,
+            greaterThanOrEqualTo(focalHeldRect.left + focalHeldRect.width * 0.15),
+            reason: '保持态下原始双指中点必须稳居焦点照片主体内部（左缘 15% 内）',
+          );
+          expect(
+            startCenter.dx,
+            lessThanOrEqualTo(focalHeldRect.right - focalHeldRect.width * 0.15),
+            reason: '保持态下原始双指中点必须稳居焦点照片主体内部（右缘 15% 内）',
+          );
           final refRowStart = rowStartIdx >= groupBase + targetCols
               ? rowStartIdx - targetCols
               : rowStartIdx + targetCols;
           final refLeft = _cardRect(tester, 'p$refRowStart').left;
           final refRight =
               _cardRect(tester, 'p${refRowStart + targetCols - 1}').right;
-          expect(
-            (rowRects.first.left - refLeft).abs(),
-            lessThan(1.0),
-            reason: '保持在目标列数时焦点行左侧不得出现留白',
+          final leftGap = math.max(0.0, rowRects.first.left - refLeft);
+          final rightGap = math.max(0.0, refRight - rowRects.last.right);
+          final actualGap = math.max(leftGap, rightGap);
+          final targetCol = rowInGroup % targetCols;
+          final w = focalHeldRect.width;
+          final gap = targetCols > 1
+              ? (rowRects[1].left - rowRects[0].right)
+              : 0.0;
+          final nativeLeft = refLeft + targetCol * (w + gap);
+          final nativeRight = nativeLeft + w;
+          final nativeCenterX = nativeLeft + w * 0.5;
+          final fullShift = (startCenter.dx - nativeCenterX).abs();
+          final minSafeGap = math.max(
+            0.0,
+            math.max(
+              startCenter.dx - (nativeRight - w * 0.18),
+              (nativeLeft + w * 0.18) - startCenter.dx,
+            ),
           );
           expect(
-            (rowRects.last.right - refRight).abs(),
-            lessThan(1.0),
-            reason: '保持在目标列数时焦点行右侧不得出现留白',
+            actualGap,
+            lessThanOrEqualTo(minSafeGap + 2.0),
+            reason: '保持态留白必须收敛至不丢焦点的几何最小安全下界',
           );
+          if (fullShift > 10.0) {
+            expect(
+              actualGap,
+              lessThan(fullShift - 10.0),
+              reason: '安全包络收拢必须相对旧版全额补偿显著收窄留白',
+            );
+          }
 
           // 3) 不松手反向捏回原列数：反向跨档瞬间焦点误差依然 < 1px
           final reverseEdge = edge - dir * 0.24;
@@ -561,10 +812,118 @@ void main() {
           await a.up();
           await b.up();
           await tester.pumpAndSettle();
+          // 4) 松手归位完成后焦点行恢复零留白标准阅读序
+          final settledStartRect = _cardRect(
+            tester,
+            'p${groupBase + (rowInGroup ~/ startCols) * startCols}',
+          );
+          final settledRefIdx = (groupBase + (rowInGroup ~/ startCols) * startCols) >=
+                  groupBase + startCols
+              ? groupBase + (rowInGroup ~/ startCols) * startCols - startCols
+              : groupBase + (rowInGroup ~/ startCols) * startCols + startCols;
+          expect(
+            (settledStartRect.left - _cardRect(tester, 'p$settledRefIdx').left).abs(),
+            lessThan(0.5),
+            reason: '松手归位后必须完全消除留白',
+          );
           await tester.pump(const Duration(milliseconds: 900));
         },
       );
     }
+
+    testWidgets(
+      'phone portrait 3->2: same-side col eliminates blank to 0px, middle col shrinks blank >55%, extreme right col stays under fingers',
+      (tester) async {
+        // A) 同侧列（3列 col0 -> 2列 col0，即 idx % 6 == 0）：保持态 0px 留白且双指仍在图内
+        await _pumpAlbumGrid(tester, size: const Size(392, 800));
+        final sameSideId = _pickCenterCardId(tester, modulo: 6, remainder: 0);
+        final sameC = _cardRect(tester, sameSideId).center;
+        final sa = await tester.startGesture(sameC - const Offset(0, 90), pointer: 22);
+        final sb = await tester.startGesture(sameC + const Offset(0, 90), pointer: 23);
+        await tester.pump();
+        final dFull = _solveDistance(targetZ: 0.0, anchorIndex: 1.0);
+        await sa.moveTo(sameC - Offset(0, dFull / 2));
+        await sb.moveTo(sameC + Offset(0, dFull / 2));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 220));
+        expect(_gridColumns(tester), 2);
+        final sameRect = _cardRect(tester, sameSideId);
+        final sameIdx = int.parse(sameSideId.substring(1));
+        final sameRefLeft = _cardRect(tester, 'p${sameIdx - 2}').left;
+        expect((sameRect.left - sameRefLeft).abs(), lessThan(0.5), reason: '同侧列保持态应零留白');
+        expect(sameC.dx, greaterThanOrEqualTo(sameRect.left + sameRect.width * 0.15));
+        expect(sameC.dx, lessThanOrEqualTo(sameRect.right - sameRect.width * 0.15));
+        await sa.up();
+        await sb.up();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 900));
+
+        // B) 常规中间列（3列 col1 -> 2列 col0，即 idx % 6 == 4）：保持态留白从旧版 92px 压到 < 42px（收窄 >55%）
+        await _pumpAlbumGrid(tester, size: const Size(392, 800));
+        final midId = _pickCenterCardId(tester, modulo: 6, remainder: 4);
+        final midC = _cardRect(tester, midId).center;
+        final ma = await tester.startGesture(midC - const Offset(0, 90), pointer: 24);
+        final mb = await tester.startGesture(midC + const Offset(0, 90), pointer: 25);
+        await tester.pump();
+        await ma.moveTo(midC - Offset(0, dFull / 2));
+        await mb.moveTo(midC + Offset(0, dFull / 2));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 220));
+        expect(_gridColumns(tester), 2);
+        final midRect = _cardRect(tester, midId);
+        final midIdx = int.parse(midId.substring(1));
+        final midRefLeft = _cardRect(tester, 'p${midIdx - 2}').left;
+        expect((midRect.left - midRefLeft).abs(), lessThan(42.0), reason: '中间列保持态留白应较旧版 92px 收窄 55%+');
+        expect(midC.dx, greaterThanOrEqualTo(midRect.left + midRect.width * 0.15));
+        expect(midC.dx, lessThanOrEqualTo(midRect.right - midRect.width * 0.15));
+        await ma.up();
+        await mb.up();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 900));
+
+        // C) 极端右列（3列 col2 -> 2列 col0，即 idx % 6 == 2，如 p50）：双指稳居照片内部不逃跑换图
+        await _pumpAlbumGrid(tester, size: const Size(392, 800));
+        final id = _pickCenterCardId(tester, modulo: 6, remainder: 2);
+        final c = _cardRect(tester, id).center;
+        final a = await tester.startGesture(c - const Offset(0, 90), pointer: 26);
+        final b = await tester.startGesture(c + const Offset(0, 90), pointer: 27);
+        await tester.pump();
+
+        // 1) 刚过临界点 z=0.379：焦点严格锚定
+        final dEdge = _solveDistance(targetZ: 0.379, anchorIndex: 1.0);
+        await a.moveTo(c - Offset(0, dEdge / 2));
+        await b.moveTo(c + Offset(0, dEdge / 2));
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(_gridColumns(tester), 2);
+        expect((_cardRect(tester, id).center - c).distance, lessThan(1.0));
+
+        // 2) 继续张开至 z=0.0 并保持：焦点中心不得逃跑 214px 导致双指落到另一张图上
+        await a.moveTo(c - Offset(0, dFull / 2));
+        await b.moveTo(c + Offset(0, dFull / 2));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        final heldRect = _cardRect(tester, id);
+        expect(
+          c.dx,
+          greaterThanOrEqualTo(heldRect.left + heldRect.width * 0.15),
+        );
+        expect(
+          c.dx,
+          lessThanOrEqualTo(heldRect.right - heldRect.width * 0.15),
+        );
+        expect((heldRect.center - c).distance, lessThan(heldRect.width * 0.4));
+
+        // 3) 松手后平滑归位至标准 2 列左缘（0 留白）
+        await a.up();
+        await b.up();
+        await tester.pumpAndSettle();
+        final settledRect = _cardRect(tester, id);
+        final idx = int.parse(id.substring(1));
+        final refLeft = _cardRect(tester, 'p${idx - 2}').left;
+        expect((settledRect.left - refLeft).abs(), lessThan(0.5));
+        await tester.pump(const Duration(milliseconds: 900));
+      },
+    );
   });
 
   group('P0-4: Continuous gestures, interruptions, re-grab and edge regions', () {
@@ -648,6 +1007,56 @@ void main() {
         expect(find.byType(DetentPinchZoomStage<int>), findsOneWidget);
         expect(find.text('已选'), findsNothing);
         await tester.pump(const Duration(milliseconds: 900));
+      },
+    );
+
+    testWidgets(
+      're-grabbing settling photo across multiple release delays (30ms, 50ms, 105ms, 150ms) never jumps before moving',
+      (tester) async {
+        for (final delayMs in <int>[30, 50, 105, 150]) {
+          await _pumpAlbumGrid(tester, size: const Size(392, 800));
+          final focalId = _pickCenterCardId(tester, modulo: 3, remainder: 1);
+          final startCenter = _cardRect(tester, focalId).center;
+          final g1 = await tester.startGesture(
+            startCenter - const Offset(90, 0),
+            pointer: 300 + delayMs,
+          );
+          final g2 = await tester.startGesture(
+            startCenter + const Offset(90, 0),
+            pointer: 301 + delayMs,
+          );
+          await tester.pump();
+          final dPartial2 = _solveDistance(targetZ: 0.20, anchorIndex: 1.0);
+          await g1.moveTo(startCenter - Offset(dPartial2 / 2, 0));
+          await g2.moveTo(startCenter + Offset(dPartial2 / 2, 0));
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(_gridColumns(tester), 2);
+          await g1.up();
+          await g2.up();
+          await tester.pump();
+          await tester.pump(Duration(milliseconds: delayMs));
+
+          final heldCenter = _cardRect(tester, focalId).center;
+          final r1 = await tester.startGesture(
+            heldCenter - const Offset(90, 0),
+            pointer: 500 + delayMs,
+          );
+          final r2 = await tester.startGesture(
+            heldCenter + const Offset(90, 0),
+            pointer: 501 + delayMs,
+          );
+          await tester.pump();
+          final jump = (_cardRect(tester, focalId).center - heldCenter).distance;
+          expect(
+            jump,
+            lessThan(1.0),
+            reason: '松手 ${delayMs}ms 后原图再捏未移动时不得发生跳变',
+          );
+          await r1.cancel();
+          await r2.cancel();
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 900));
+        }
       },
     );
 

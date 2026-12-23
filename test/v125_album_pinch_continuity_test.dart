@@ -191,6 +191,7 @@ void testAlbumPinch(bool anchored) {
             currentDistance: mid,
             maxIndex: 2,
             referenceSpanPx: size.shortestSide >= 600 ? 360 : 180,
+            directTracking: true,
           );
           if (z > index) {
             lo = mid;
