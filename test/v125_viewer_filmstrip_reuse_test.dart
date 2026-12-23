@@ -58,6 +58,38 @@ void main() {
       );
     });
 
+    test('Registered disk thumbnails share the grid key at each density', () {
+      const path = '/tmp/filmstrip-local.jpg';
+      final digest = 'a' * 64;
+      PhotoImageProviders.registerDiskThumbnail(
+        digest,
+        '/tmp/filmstrip-thumb.jpg',
+      );
+      addTearDown(() => PhotoImageProviders.evictDiskThumbnail(sha256: digest));
+      for (final columns in [3, 5, 6, 8]) {
+        final grid = PhotoImageProviders.sharedGridTile(
+          path,
+          logicalScreenWidth: 411.4,
+          devicePixelRatio: 2.625,
+          columns: columns,
+          sha256: digest,
+        );
+        final width = PhotoImageProviders.extractGridThumbWidth(grid)!;
+        expect(
+          PhotoImageProviders.stillForExactGridWidth(
+            path,
+            width: width,
+            sha256: digest,
+          ),
+          equals(grid),
+        );
+        expect(
+          PhotoImageProviders.stillForExactGridWidth(path, width: width),
+          isNot(equals(grid)),
+        );
+      }
+    });
+
     testWidgets(
       'ViewerFilmstripScrubber starts at target index on first frame and shares grid bucket provider',
       (tester) async {
@@ -244,6 +276,43 @@ void main() {
           );
         }
 
+        // A different album can reuse the ID without sharing its media.
+        final otherPath = (await tester.runAsync(() async {
+          return writeTempTestPhoto(
+            File(photoPath).parent,
+            fileName: 'other.png',
+          );
+        }))!;
+        final replacement = photo.copyWith(assetPath: otherPath);
+        final replacementProvider = PhotoImageProviders.stillForTier(
+          otherPath,
+          tier: PhotoDecodeTier.viewerFit,
+          logicalScreenWidth: 1080 / 2.625,
+          devicePixelRatio: 2.625,
+        );
+        handle.activePhoto = replacement;
+        handle.activeProvider = replacementProvider;
+        await tester.pump(const Duration(milliseconds: 16));
+        final flight = tester
+            .widgetList<Image>(find.byType(Image))
+            .firstWhere((image) => image.image == replacementProvider);
+        final placeholder = flight.frameBuilder!(
+          tester.element(find.byType(Image).first),
+          const SizedBox(),
+          null,
+          false,
+        ) as Image;
+        expect(
+          placeholder.image,
+          PhotoImageProviders.stillForTier(
+            replacement.assetPath,
+            tier: PhotoDecodeTier.editorialCard,
+            logicalScreenWidth: 1080 / 2.625,
+            devicePixelRatio: 2.625,
+          ),
+        );
+        handle.activePhoto = photo;
+        handle.activeProvider = viewerProvider;
         await tester.pumpAndSettle();
       },
     );

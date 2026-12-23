@@ -61,7 +61,6 @@ class _GridFocus {
     required int initialDetentIndex,
     double initialShift = 0.0,
     _RenderTileTravel? frozenTravel,
-    String? frozenTravelId,
     Offset frozenTravelOffset = Offset.zero,
   }) : activeColumns = columns,
        activeDetentIndex = initialDetentIndex,
@@ -69,11 +68,9 @@ class _GridFocus {
        entryContinuousIndex = initialDetentIndex.toDouble(),
        entryDirection = 0,
        frozenTravel = frozenTravel,
-       frozenTravelId = frozenTravel != null ? frozenTravelId : null,
        frozenTravelX = frozenTravel != null ? frozenTravelOffset.dx : 0.0,
        initialTravelY = frozenTravel != null ? frozenTravelOffset.dy : 0.0;
 
-  final origins = <String, Offset>{};
   String id;
   int index;
   int localIndex;
@@ -92,7 +89,6 @@ class _GridFocus {
   double releaseStartShift = 0.0;
   bool isSettlingRelease = false;
   _RenderTileTravel? frozenTravel;
-  String? frozenTravelId;
   double frozenTravelX;
   double initialTravelY;
 
@@ -101,14 +97,12 @@ class _GridFocus {
   void releaseFrozenTravel(TickerProvider vsync, Duration duration) {
     frozenTravel?.releaseWith(vsync, duration);
     frozenTravel = null;
-    frozenTravelId = null;
     frozenTravelX = 0.0;
   }
 
   void clearFrozenTravel() {
     frozenTravel?.clearFreeze();
     frozenTravel = null;
-    frozenTravelId = null;
     frozenTravelX = 0.0;
   }
 
@@ -255,7 +249,6 @@ class _GridFocus {
     if (frozenTravel != null && !identical(frozenTravel, nextFrozenTravel)) {
       frozenTravel!.clearFreeze();
     }
-    final Offset? keptOrigin = nextFrozenTravel != null ? origins[nextId] : null;
     id = nextId;
     index = nextIndex;
     localIndex = nextLocalIndex;
@@ -273,13 +266,8 @@ class _GridFocus {
     isSettlingRelease = false;
     releaseStartShift = 0.0;
     frozenTravel = nextFrozenTravel;
-    frozenTravelId = nextFrozenTravel != null ? nextId : null;
     frozenTravelX = nextFrozenTravel != null ? nextFrozenTravelOffset.dx : 0.0;
     initialTravelY = nextFrozenTravel != null ? nextFrozenTravelOffset.dy : 0.0;
-    origins.clear();
-    if (keptOrigin != null) {
-      origins[nextId] = keptOrigin;
-    }
   }
 
   Widget positionTile(
@@ -343,6 +331,7 @@ class _RenderTileTravel extends RenderFractionalTranslation {
   bool _frozen = false;
   Offset _frozenFraction = Offset.zero;
   AnimationController? _releaseAnimation;
+
   VoidCallback? onThaw;
 
   bool get isFrozen => _frozen;
@@ -416,7 +405,7 @@ class _RenderTileTravel extends RenderFractionalTranslation {
         if (!identical(_releaseAnimation, controller)) return;
         _start = Offset.zero;
         clearFreeze();
-      }),
+      }, onError: (_) {}),
     );
   }
 

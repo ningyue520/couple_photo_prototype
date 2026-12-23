@@ -46,6 +46,7 @@ Future<
     MemoryInteractionStore interactions,
     ScrollController scrollController,
     AlbumModel album,
+    ValueNotifier<int> hostRebuildTick,
   })
 >
 _pumpAlbumGrid(
@@ -53,6 +54,7 @@ _pumpAlbumGrid(
   Size size = const Size(392, 800),
   bool chapterByDay = false,
   int photoCount = 120,
+  int chapterSize = 25,
   bool disableAnimations = false,
   double scrollFraction = 0.45,
 }) async {
@@ -63,8 +65,10 @@ _pumpAlbumGrid(
 
   final library = AlbumLibraryStore();
   final interactions = MemoryInteractionStore();
+  final hostRebuildTick = ValueNotifier<int>(0);
   addTearDown(library.dispose);
   addTearDown(interactions.dispose);
+  addTearDown(hostRebuildTick.dispose);
 
   final path = (await tester.runAsync(() async {
     final dir = await Directory.systemTemp.createTemp('album_pinch_s4_r2_');
@@ -88,7 +92,7 @@ _pumpAlbumGrid(
         assetPath: path,
         timeLabel: '12:00',
         caption: '',
-        dateLabel: '2026.12.0${1 + (i ~/ 25)}',
+        dateLabel: '2026.12.0${1 + (i ~/ chapterSize)}',
         aspectHint: 'portrait',
       ),
     ),
@@ -96,10 +100,18 @@ _pumpAlbumGrid(
   await tester.runAsync(() => library.load(initialSeedAlbum: album));
 
   Widget app = MaterialApp(
-    home: AlbumPage(
-      albumId: album.albumId,
-      libraryStore: library,
-      interactionStore: interactions,
+    home: ValueListenableBuilder<int>(
+      valueListenable: hostRebuildTick,
+      builder: (context, tick, _) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(
+          textScaler: TextScaler.linear(1.0 + tick * 0.0001),
+        ),
+        child: AlbumPage(
+          albumId: album.albumId,
+          libraryStore: library,
+          interactionStore: interactions,
+        ),
+      ),
     ),
   );
   if (disableAnimations) {
@@ -136,6 +148,7 @@ _pumpAlbumGrid(
     interactions: interactions,
     scrollController: scrollController,
     album: album,
+    hostRebuildTick: hostRebuildTick,
   );
 }
 
@@ -211,6 +224,30 @@ Future<void> _pumpFrames(WidgetTester tester, int ms, {int stepMs = 16}) async {
   }
 }
 
+Future<String> _releaseThreeToTwo(WidgetTester tester) async {
+  final id = _pickCenterCardId(tester, modulo: 3, remainder: 1);
+  final center = _cardRect(tester, id).center;
+  final distance = _solveDistance(targetZ: 0.20, anchorIndex: 1.0);
+  final a = await tester.startGesture(
+    center - const Offset(90, 0),
+    pointer: 710,
+  );
+  final b = await tester.startGesture(
+    center + const Offset(90, 0),
+    pointer: 711,
+  );
+  await tester.pump();
+  await a.moveTo(center - Offset(distance / 2, 0));
+  await b.moveTo(center + Offset(distance / 2, 0));
+  await tester.pump(const Duration(milliseconds: 16));
+  expect(_gridColumns(tester), 2);
+  await a.up();
+  await b.up();
+  await tester.pump();
+  await _pumpFrames(tester, 40);
+  return id;
+}
+
 Future<({String topFocus, String secondId, String siblingId})>
 _enterIndependentReturn(
   WidgetTester tester, {
@@ -266,6 +303,173 @@ _enterIndependentReturn(
 }
 
 void main() {
+  group('Stage 4 and 5 rebuild handoffs', () {
+    for (final scenario in [
+      'R4-1A',
+      'R4-1B',
+      'R4-2A',
+      'R4-2B',
+      'R4-2C',
+      'R4-4A',
+      'R4-4B',
+    ]) {
+      testWidgets('$scenario preserves painted positions across rebuild', (
+        tester,
+      ) async {
+        final chapter = scenario == 'R4-2C';
+        final env = await _pumpAlbumGrid(
+          tester,
+          chapterByDay: chapter,
+          chapterSize: chapter ? 17 : 25,
+        );
+        final focal = await _releaseThreeToTwo(tester);
+        final index = int.parse(focal.substring(1));
+        final sibling = 'p${index.isEven ? index + 1 : index - 1}';
+        final other = 'p${index + 4}';
+        final flying = 'p${index + 2}';
+        String grabbed;
+        String observed;
+        if (scenario.startsWith('R4-1')) {
+          grabbed = sibling;
+          observed = sibling;
+        } else if (scenario.startsWith('R4-2')) {
+          grabbed = chapter
+              ? tester
+                    .widgetList<GalleryPhotoCard>(find.byType(GalleryPhotoCard))
+                    .lastWhere(
+                      (card) =>
+                          card.photo.dateLabel !=
+                          env.album.photos[index].dateLabel,
+                    )
+                    .photo
+                    .id
+              : other;
+          observed = focal;
+        } else {
+          grabbed = scenario == 'R4-4A' ? focal : other;
+          observed = scenario == 'R4-4A' ? other : flying;
+        }
+        final center = _cardRect(tester, grabbed).center;
+        final stage = tester.getRect(find.byType(DetentPinchZoomStage<int>));
+        expect(stage.contains(center - const Offset(0, 45)), isTrue);
+        expect(stage.contains(center + const Offset(0, 45)), isTrue);
+        final a = await tester.startGesture(
+          center - const Offset(0, 45),
+          pointer: 720,
+        );
+        final b = await tester.startGesture(
+          center + const Offset(0, 45),
+          pointer: 721,
+        );
+        await tester.pump();
+        if (scenario == 'R4-1B') {
+          await _pumpFrames(tester, 48);
+          await a.up();
+          await b.up();
+          await tester.pump();
+          await _pumpFrames(tester, 32);
+        } else if (scenario.startsWith('R4-2')) {
+          await _pumpFrames(tester, chapter ? 24 : 32);
+        } else if (scenario.startsWith('R4-4')) {
+          await _pumpFrames(tester, 16);
+        }
+        final before = _cardRect(tester, observed).center;
+        if (scenario == 'R4-2B') {
+          env.library.addPhotoItemsToAlbum(env.album.albumId, [
+            env.album.photos.first.copyWith(id: 'tail_added_r42b'),
+          ]);
+        } else {
+          env.hostRebuildTick.value++;
+        }
+        await tester.pump();
+        expect(
+          (_cardRect(tester, observed).center - before).distance,
+          lessThan(1.0),
+          reason: '$scenario must preserve $observed on rebuild',
+        );
+        if (scenario != 'R4-1B') {
+          await a.up();
+          await b.up();
+        }
+        await tester.pumpAndSettle();
+        if (!chapter || index % 17 != 16) {
+          final alignedSibling = chapter
+              ? 'p${index + (index % 17 % 2 == 0 ? 1 : -1)}'
+              : sibling;
+          expect(
+            _cardRect(tester, focal).top,
+            closeTo(_cardRect(tester, alignedSibling).top, 0.5),
+            reason: '$scenario must finish aligned',
+          );
+        }
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('R4-3 invalidates a stale row before reverse crossing', (
+      tester,
+    ) async {
+      final env = await _pumpAlbumGrid(tester);
+      final destination = env.library.createAlbum(
+        title: 'Destination',
+        initialPhotos: [env.album.photos.first.copyWith(id: 'destination_0')],
+      );
+      await tester.pumpAndSettle();
+      final focal = await _releaseThreeToTwo(tester);
+      env.library.movePhotos(
+        fromAlbumId: env.album.albumId,
+        toAlbumId: destination.albumId,
+        photoIds: ['p0'],
+      );
+      await tester.pump();
+      await _pumpFrames(tester, 16);
+      final center = _cardRect(tester, focal).center;
+      final a = await tester.startGesture(
+        center - const Offset(0, 60),
+        pointer: 730,
+      );
+      final b = await tester.startGesture(
+        center + const Offset(0, 60),
+        pointer: 731,
+      );
+      await tester.pump();
+      var distance = 120.0;
+      var crossed = false;
+      for (var step = 0; step < 700; step++) {
+        final before = _cardRect(tester, focal);
+        final previousColumns = _gridColumns(tester);
+        distance -= distance > 96 ? 1.5 : 0.1;
+        if (distance < 40) break;
+        await a.moveTo(center - Offset(0, distance / 2));
+        await b.moveTo(center + Offset(0, distance / 2));
+        await tester.pump(const Duration(milliseconds: 16));
+        if (_gridColumns(tester) != previousColumns) {
+          crossed = true;
+          expect(_gridColumns(tester), 3);
+          final after = _cardRect(tester, focal);
+          expect((after.center.dx - before.center.dx).abs(), lessThan(1.0));
+          expect((after.center.dy - before.center.dy).abs(), lessThan(1.0));
+          break;
+        }
+      }
+      expect(
+        crossed,
+        isTrue,
+        reason: 'R4-3 must cross from two to three columns',
+      );
+      await a.up();
+      await b.up();
+      await tester.pumpAndSettle();
+      final index = int.parse(focal.substring(1));
+      final sibling = 'p${index + ((index - 1) % 3 == 2 ? -1 : 1)}';
+      expect(
+        _cardRect(tester, focal).top,
+        closeTo(_cardRect(tester, sibling).top, 0.5),
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
+
   group('1. Different re-grab delays (0ms..post-settle)', () {
     testWidgets(
       're-grabbing at 0, 16, 30, 50, 80, 105, 150, 210 (near end), and 500ms (finished) keeps contact, first micro-move, and off-center reverse switch < 1px',

@@ -55,3 +55,29 @@ p95 changed from 81.32 to 63.26 ms, but the longest consecutive misses rose
 from 3 to 7. Do not claim a pacing or memory pass from these results.
 Hardware, sustained thermal load and native display latency remain unverified.
 See the external V12.5 stage 5 evidence and review handoff for reproduction.
+
+## Candidate verification after the joint review
+
+Base the isolated candidate on fcc2224. Keep the stage 5 work bounds and the
+viewer thumbnail reuse change. Reconcile a33db31 without duplicating row clocks
+or tile listeners. Keep reflow, row compensation and caught tile transforms
+composed through host and library updates. Invalidate stale physical rows on
+index changes. Require all eight joint review jumps below one logical pixel
+and final alignment after release. Verify matched and mismatched viewer media,
+the 5000-item filmstrip, historical review files, work counts, lifecycle,
+analyzer, full tests and Android x64 Debug. Treat device timing as unverified.
+
+### Candidate checks
+
+The untouched joint suite failed 8/8 at fcc2224 and passed 8/8 at a33db31.
+The candidate preserves the stage 5 key sweep and edit-release fallback.
+Seven rebuild deltas measured zero. The reverse crossing after moving the
+first photo measured 0.060 logical pixels horizontally. The four prior
+review files and the eight additional edit, trajectory and teardown tests
+passed. The 5000-photo fixture recorded 10064 viewer ID reads in all three
+trials and reused the neighbor provider. These are work counts, not timings.
+
+The zoom transition now checks media identity before reusing the original
+thumbnail. A same-ID/different-path regression failed before this guard.
+Motion Moments passes the digest to both source and viewer thumbnails.
+Registered disk provider keys are checked at 3, 5, 6 and 8 columns.

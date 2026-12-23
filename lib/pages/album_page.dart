@@ -121,9 +121,11 @@ class AlbumPage extends StatefulWidget {
 class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
   final _scrollController = _AlbumScrollController();
   _GridFocus? _focus;
-  // A new contact can own a different row while the previous row is moving.
   _GridFocus? _settlingRow;
+  // Reflow and caught tiles can outlive the gesture that started them.
+  final _reflowOrigins = <String, Offset>{};
   final _caughtTiles = <String, _RenderTileTravel>{};
+
   bool _pinchContact = false;
   int _rowSettleToken = 0;
   ValueListenable<PinchZoomProgress<int>>? _pinchProgressListenable;
@@ -131,11 +133,20 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
   late final _reflow = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 200),
-  );
+  )..addStatusListener((status) {
+    if (status == AnimationStatus.completed) _reflowOrigins.clear();
+  });
   late final _rowSettle = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 220),
   );
+
+  void _clearTileTravel() {
+    for (final tile in _caughtTiles.values.toList()) {
+      tile.clearFreeze();
+    }
+    _reflowOrigins.clear();
+  }
 
   int _detentIndexForColumns(List<PinchZoomDetent<int>> detents, int columns) {
     final idx = detents.indexWhere((d) => d.value == columns);
@@ -293,7 +304,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     if (!_rowSettle.isAnimating) {
       _rowSettle.value = 0;
     }
-    final nextFocus = _GridFocus(
+    _focus = _GridFocus(
       nearestItem.itemKey,
       nearestItem.index,
       local,
@@ -305,16 +316,8 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       _scrollController.offset,
       initialDetentIndex: detentIndex,
       frozenTravel: activeTravel,
-      frozenTravelId: activeTravel != null ? nearestItem.itemKey : null,
       frozenTravelOffset: frozenTravelOffset,
     );
-    if (activeTravel != null) {
-      final Offset? keptOrigin = previous?.origins[nearestItem.itemKey];
-      if (keptOrigin != null) {
-        nextFocus.origins[nearestItem.itemKey] = keptOrigin;
-      }
-    }
-    _focus = nextFocus;
   }
 
   void _alignFocus(int columns, List<PinchZoomDetent<int>> detents) {
@@ -341,14 +344,14 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     final stage = _scrollableStageKey.currentContext?.findRenderObject();
     if (stage is! RenderBox || !stage.hasSize) return;
     final bounds = stage.localToGlobal(Offset.zero) & stage.size;
-    focus.origins.clear();
+    _clearTileTravel();
     for (final entry in _itemKeys.entries) {
       if (entry.key == focus.id) continue;
       final box = entry.value.currentContext?.findRenderObject();
       if (box is! RenderBox || !box.attached || !box.hasSize) continue;
       final center = box.localToGlobal(box.size.center(Offset.zero));
       if (center.isFinite && bounds.inflate(box.size.height).contains(center)) {
-        focus.origins[entry.key] = center;
+        _reflowOrigins[entry.key] = center;
       }
     }
     focus.onColumnsChanged(
@@ -357,9 +360,8 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       progress: _pinchProgressListenable?.value,
       settleValue: _rowSettle.value,
     );
-    _rowSettle.stop();
     _settlingRow = null;
-    _caughtTiles.clear();
+    _rowSettle.stop();
     _rowSettle.value = 1;
     _reflow.forward(from: 0);
   }
@@ -568,7 +570,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         !identical(oldWidget.interactionStore, widget.interactionStore)) {
       _focus = null;
       _settlingRow = null;
-      _caughtTiles.clear();
+      _clearTileTravel();
       _cachedLibRev = -1;
       _cachedIntRev = -1;
       _cachedAlbumRef = null;
@@ -576,6 +578,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       _cachedRailChapterSig = '';
       if (oldWidget.albumId != widget.albumId) {
         _itemKeys.clear();
+        _newSourceKeys = 0;
         _chapterKeys.clear();
         _selectedPhotoIds.clear();
         _isSelecting = false;
@@ -600,7 +603,8 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     _chapterDetectThrottleTimer = null;
     _programmaticChapterJumpUnlockTimer?.cancel();
     _programmaticChapterJumpUnlockTimer = null;
-    _focus?.clearFrozenTravel();
+    _clearTileTravel();
+    _settlingRow = null;
     _focus = null;
     _reflow.dispose();
     _rowSettle.dispose();
@@ -3217,7 +3221,6 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
           _cachedAlbumRef = album;
           _cachedFilterForChapters = effectiveFilter;
           _cachedChapterSig = nextChapterSig;
-          _focus = null;
           _cachedDayChapters =
               (chapterByDayEnabled && filteredPhotos.isNotEmpty)
               ? List<AlbumDayChapter>.unmodifiable(
@@ -3233,6 +3236,17 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
                   for (final chapter in _cachedDayChapters) ...chapter.photos,
                 ])
               : filteredPhotos;
+          // A revision can append photos without changing either tracked row.
+          bool moved(_GridFocus row) =>
+              row.index >= _cachedDisplayPhotos.length ||
+              _cachedDisplayPhotos[row.index].id != row.id;
+          final focus = _focus;
+          if (focus != null && moved(focus)) _focus = null;
+          final settling = _settlingRow;
+          if (settling != null && moved(settling)) {
+            _settlingRow = null;
+            _rowSettle.stop();
+          }
           if (_chapterKeys.isNotEmpty) {
             final liveChapterKeys = <String>{
               for (final c in _cachedDayChapters) c.dateKey,
@@ -4925,27 +4939,26 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         index: globalIndex,
         child: card,
       );
-      final caught = _caughtTiles[photo.id];
-      if (caught != null && caught.isFrozen) {
-        return _TileTravel(origin: caught._origin, animation: _reflow, child: item);
-      }
-      final focus = _focus;
+      final origin = _caughtTiles[photo.id]?._origin ?? _reflowOrigins[photo.id];
+      final tile = origin == null
+          ? item
+          : _TileTravel(origin: origin, animation: _reflow, child: item);
+      final focus = _settlingRow ?? _focus;
       final progressListenable = _pinchProgressListenable;
       final rowMotion = _rowMotionListenable;
-      if (focus == null || progressListenable == null || rowMotion == null) {
-        return item;
+      if (focus == null ||
+          focus.activeShift == 0 ||
+          progressListenable == null ||
+          rowMotion == null) {
+        return tile;
       }
-      final origin = focus.origins[photo.id];
-      final bool keepFrozenTravel = focus.frozenTravelId == photo.id;
       return focus.positionTile(
         globalIndex,
         effectiveGridCols,
         _rowSettle,
         progressListenable,
         rowMotion,
-        origin == null || (_reflow.isCompleted && !keepFrozenTravel)
-            ? item
-            : _TileTravel(origin: origin, animation: _reflow, child: item),
+        tile,
       );
     }
 
