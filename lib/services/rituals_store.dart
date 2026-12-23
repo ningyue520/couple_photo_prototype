@@ -17,6 +17,10 @@ import 'voice_note_service.dart';
 
 part 'rituals_widget_snapshot.dart';
 
+class CapsulePersistenceException implements Exception {
+  const CapsulePersistenceException();
+}
+
 /// 「拾光」仪式感、恋爱百事志 2.0、火漆时光胶囊、桌面杂志小组件与离线纪念日提醒独立状态仓库。
 ///
 /// - 持久化分舱：`rituals_state.json`（走 `couple_photo_prototype/storage` 的
@@ -53,6 +57,9 @@ class RitualsStore extends ChangeNotifier {
   int _persistedVersion = 0;
   Future<void>? _loadFuture;
   Future<bool>? _writeFuture;
+  Future<void>? _capsuleMutationTail;
+  List<TimeCapsuleEntry> _pendingWidgetSealedCapsules = const [];
+  int _storageGeneration = 0;
   Future<void>? _enterFreezeFuture;
   Timer? _debounce;
   Set<String> Function()? _hiddenPhotoIdsProvider;
@@ -73,7 +80,11 @@ class RitualsStore extends ChangeNotifier {
   RitualsState get state => _state;
 
   bool get hasUnpersistedChanges =>
-      !_loaded || _disposed || _loadCorrupted || _storageFrozen ||
+      !_loaded ||
+      _disposed ||
+      _loadCorrupted ||
+      _storageFrozen ||
+      _writeFuture != null ||
       _persistedVersion < _version;
   WidgetPreference get widgetPreference => _state.widgetPreference;
   BucketListState get bucketList => _state.parsedBucketList;
@@ -515,27 +526,110 @@ class RitualsStore extends ChangeNotifier {
     return List<TimeCapsuleEntry>.unmodifiable(result);
   }
 
-  Future<void> _updateTimeCapsules(
+  Future<T> _mutateCapsules<T>(
+    T Function() onUnavailable,
+    Future<T> Function() mutate,
+  ) {
+    final generation = _storageGeneration;
+    final wasFrozen = _storageFrozen;
+    Future<T> run() async {
+      if (wasFrozen ||
+          _disposed ||
+          _storageFrozen ||
+          generation != _storageGeneration) {
+        return onUnavailable();
+      }
+      await load();
+      if (_disposed ||
+          _loadCorrupted ||
+          _storageFrozen ||
+          generation != _storageGeneration) {
+        return onUnavailable();
+      }
+      return mutate();
+    }
+
+    final previous = _capsuleMutationTail;
+    final result = previous == null ? run() : previous.then((_) => run());
+    final tail = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    _capsuleMutationTail = tail;
+    unawaited(
+      tail.whenComplete(() {
+        if (identical(_capsuleMutationTail, tail)) _capsuleMutationTail = null;
+      }),
+    );
+    return result;
+  }
+
+  Future<bool> _updateTimeCapsules(
     List<TimeCapsuleEntry> next, {
     AlbumLibraryStore? libraryStore,
   }) async {
-    if (_disposed) return;
-    _state = _state.copyWith(
-      timeCapsules: List<Map<String, dynamic>>.unmodifiable(
-        next.map((e) => e.toJson()).toList(growable: false),
-      ),
+    final generation = _storageGeneration;
+    while (_writeFuture != null) {
+      await _writeFuture;
+    }
+    if (_disposed ||
+        _loadCorrupted ||
+        _storageFrozen ||
+        generation != _storageGeneration) {
+      return false;
+    }
+
+    final capsules = List<Map<String, dynamic>>.unmodifiable(
+      next.map((e) => e.toJson()),
     );
-    _version++;
-    notifyListeners();
-    _scheduleWrite();
-    // Withdraw newly sealed photos without waiting for the state writer.
-    if (libraryStore != null) {
+    final version = _version;
+    final snapshot = _state.copyWith(timeCapsules: capsules);
+
+    // Keep the capsule candidate out of live state and ordinary flushes until
+    // storage acknowledges it. Retain unrelated edits made during the write.
+    Future<bool> commit() async {
+      final payload = await _encodeSnapshot(snapshot);
+      if (payload == null ||
+          _disposed ||
+          _loadCorrupted ||
+          _storageFrozen ||
+          generation != _storageGeneration) {
+        return false;
+      }
+      if (!await _writeRaw(payload, version)) return false;
+      _state = _state.copyWith(timeCapsules: capsules);
+      if (_version == version) {
+        _persistedVersion = ++_version;
+      } else {
+        _version++;
+        _scheduleWrite();
+      }
+      return true;
+    }
+
+    final pendingSealed = next.where((capsule) => capsule.isSealed).toList();
+    _pendingWidgetSealedCapsules = pendingSealed;
+    if (libraryStore != null && pendingSealed.isNotEmpty) {
       unawaited(publishWidgetSnapshot(libraryStore));
     }
-    await flushChanges();
-    if (libraryStore != null) {
-      await syncFromLibrary(libraryStore);
+    final task = commit();
+    _writeFuture = task;
+    final bool saved;
+    try {
+      saved = await task;
+    } finally {
+      _pendingWidgetSealedCapsules = const [];
+      if (identical(_writeFuture, task)) _writeFuture = null;
     }
+    if (!_disposed && !_storageFrozen && generation == _storageGeneration) {
+      if (saved) {
+        notifyListeners();
+        if (libraryStore != null) await syncFromLibrary(libraryStore);
+      } else if (libraryStore != null && pendingSealed.isNotEmpty) {
+        await publishWidgetSnapshot(libraryStore);
+      }
+    }
+    return saved;
   }
 
   /// 全部时光胶囊所引用的合法离线语音文件名集合。
@@ -607,45 +701,50 @@ class RitualsStore extends ChangeNotifier {
     AlbumLibraryStore? libraryStore,
     VoiceNoteAttachment? voiceNote,
     bool allowEarlyOpen = true,
-  }) async {
-    final cleanTitle = title.trim();
-    if (cleanTitle.isEmpty) {
-      throw ArgumentError.value(title, 'title', 'Capsule title is empty');
-    }
-    final nowDt = createdAt ?? DateTime.now();
-    final safePhotos = attachedPhotoPaths
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty && _isPublicSafePhotoPath(p))
-        .toList(growable: false);
-    final safeVoiceNote =
-        voiceNote != null &&
-            VoiceNoteAttachment.isValidFileName(voiceNote.voiceFileName)
-        ? voiceNote
-        : null;
-    final existing = _state.parsedTimeCapsules;
-    final entry = TimeCapsuleEntry(
-      id: 'capsule_${nowDt.millisecondsSinceEpoch}_${existing.length}',
-      title: cleanTitle,
-      body: body.trim(),
-      senderLabel: senderLabel.trim(),
-      sealStyle: sealStyle,
-      createdAtMs: nowDt.millisecondsSinceEpoch,
-      unlockAtMs: unlockAt.millisecondsSinceEpoch,
-      attachedPhotoPaths: safePhotos,
-      status: TimeCapsuleStatus.sealed,
-      isFromPartner: isFromPartner,
-      linkedAnniversaryTitle: linkedAnniversaryTitle?.trim().isEmpty == true
-          ? null
-          : linkedAnniversaryTitle?.trim(),
-      voiceNote: safeVoiceNote,
-      allowEarlyOpen: allowEarlyOpen,
-    );
-    await _updateTimeCapsules(
-      <TimeCapsuleEntry>[entry, ...existing],
-      libraryStore: libraryStore,
-    );
-    return entry;
-  }
+  }) => _mutateCapsules<TimeCapsuleEntry>(
+    () => throw const CapsulePersistenceException(),
+    () async {
+      final cleanTitle = title.trim();
+      if (cleanTitle.isEmpty) {
+        throw ArgumentError.value(title, 'title', 'Capsule title is empty');
+      }
+      final nowDt = createdAt ?? DateTime.now();
+      final safePhotos = attachedPhotoPaths
+          .map((p) => p.trim())
+          .where((p) => p.isNotEmpty && _isPublicSafePhotoPath(p))
+          .toList(growable: false);
+      final safeVoiceNote =
+          voiceNote != null &&
+              VoiceNoteAttachment.isValidFileName(voiceNote.voiceFileName)
+          ? voiceNote
+          : null;
+      final existing = _state.parsedTimeCapsules;
+      final entry = TimeCapsuleEntry(
+        id: 'capsule_${nowDt.millisecondsSinceEpoch}_${existing.length}',
+        title: cleanTitle,
+        body: body.trim(),
+        senderLabel: senderLabel.trim(),
+        sealStyle: sealStyle,
+        createdAtMs: nowDt.millisecondsSinceEpoch,
+        unlockAtMs: unlockAt.millisecondsSinceEpoch,
+        attachedPhotoPaths: safePhotos,
+        status: TimeCapsuleStatus.sealed,
+        isFromPartner: isFromPartner,
+        linkedAnniversaryTitle: linkedAnniversaryTitle?.trim().isEmpty == true
+            ? null
+            : linkedAnniversaryTitle?.trim(),
+        voiceNote: safeVoiceNote,
+        allowEarlyOpen: allowEarlyOpen,
+      );
+      if (!await _updateTimeCapsules(<TimeCapsuleEntry>[
+        entry,
+        ...existing,
+      ], libraryStore: libraryStore)) {
+        throw const CapsulePersistenceException();
+      }
+      return entry;
+    },
+  );
 
   /// 启封指定时光胶囊信（`early: true` 标记为「提前启封」并永久刻录印记；
   /// 若传入 [resolvedBody]，用于在启封瞬间填入经端到端解密还原的伴侣胶囊正文并清理密文封装）。
@@ -655,7 +754,7 @@ class RitualsStore extends ChangeNotifier {
     DateTime? now,
     AlbumLibraryStore? libraryStore,
     String? resolvedBody,
-  }) async {
+  }) => _mutateCapsules<TimeCapsuleEntry?>(() => null, () async {
     if (_disposed || _loadCorrupted) return null;
     final cleanId = id.trim();
     final list = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
@@ -679,9 +778,10 @@ class RitualsStore extends ChangeNotifier {
       clearSealedCiphertext: resolvedBody != null,
     );
     list[idx] = updated;
-    await _updateTimeCapsules(list, libraryStore: libraryStore);
-    return updated;
-  }
+    return await _updateTimeCapsules(list, libraryStore: libraryStore)
+        ? updated
+        : null;
+  });
 
   /// 更新指定时光胶囊信正文的莫兰迪选字高亮区间并原子落盘（重启完整恢复）。
   ///
@@ -690,7 +790,7 @@ class RitualsStore extends ChangeNotifier {
   Future<bool> updateCapsuleHighlights(
     String capsuleId,
     List<TextHighlightSpan> highlights,
-  ) async {
+  ) => _mutateCapsules<bool>(() => false, () async {
     if (_disposed || _loadCorrupted || _storageFrozen) return false;
     final cleanId = capsuleId.trim();
     if (cleanId.isEmpty) return false;
@@ -703,32 +803,18 @@ class RitualsStore extends ChangeNotifier {
       highlights,
       target.body,
     );
-    if (listEquals(target.highlights, normalized)) {
-      if (_persistedVersion >= _version) {
-        return true;
-      }
-      final targetVersion = _version;
-      await flushChanges();
-      return !_disposed &&
-          !_loadCorrupted &&
-          !_storageFrozen &&
-          _persistedVersion >= targetVersion;
-    }
-    final targetVersion = _version + 1;
+    if (listEquals(target.highlights, normalized)) return true;
     list[idx] = target.copyWith(highlights: normalized);
-    await _updateTimeCapsules(list);
-    return !_disposed &&
-        !_loadCorrupted &&
-        !_storageFrozen &&
-        _persistedVersion >= targetVersion;
-  }
+    return _updateTimeCapsules(list);
+  });
 
   /// 删除指定时光胶囊信，并在对应语音文件不再被其他胶囊或外部引用时安全清理。
   Future<bool> deleteTimeCapsule(
     String id, {
     AlbumLibraryStore? libraryStore,
     Set<String> externalReferencedVoiceFileNames = const <String>{},
-  }) async {
+    Set<String>? Function()? currentExternalVoiceFileNames,
+  }) => _mutateCapsules<bool>(() => false, () async {
     final cleanId = id.trim();
     final existing = _state.parsedTimeCapsules;
     TimeCapsuleEntry? removed;
@@ -741,60 +827,74 @@ class RitualsStore extends ChangeNotifier {
       }
     }
     if (removed == null) return false;
-    await _updateTimeCapsules(next, libraryStore: libraryStore);
+    final generation = _storageGeneration;
+    if (!await _updateTimeCapsules(next, libraryStore: libraryStore)) {
+      return false;
+    }
+    if (_disposed || _storageFrozen || generation != _storageGeneration) {
+      return true;
+    }
+    final currentReferences = currentExternalVoiceFileNames == null
+        ? const <String>{}
+        : currentExternalVoiceFileNames();
+    if (currentReferences == null) return true;
     final removedVoiceFileName = removed.voiceNote?.voiceFileName;
     if (removedVoiceFileName != null &&
         VoiceNoteAttachment.isValidFileName(removedVoiceFileName)) {
       final stillReferenced = <String>{
         ...allCapsuleVoiceFileNames,
         ...externalReferencedVoiceFileNames,
+        ...currentReferences,
       };
-      unawaited(
-        VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
-          removedVoiceFileName,
-          referencedFileNames: stillReferenced,
-        ),
+      await VoiceNoteService.instance.deleteVoiceFileIfUnreferenced(
+        removedVoiceFileName,
+        referencedFileNames: stillReferenced,
       );
     }
     return true;
-  }
+  });
 
   /// 导入伴侣寄来的 `.withyou-capsule` 时光胶囊信，保留锁定态等待到期日启封。
   Future<TimeCapsuleEntry> importPartnerCapsule(
     TimeCapsuleEntry entry, {
     AlbumLibraryStore? libraryStore,
-  }) async {
-    final existing = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
-    final safePhotos = entry.attachedPhotoPaths
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty && _isPublicSafePhotoPath(p))
-        .toList(growable: false);
-    var targetId = entry.id.trim();
-    if (targetId.isEmpty) {
-      targetId =
-          'partner_capsule_${DateTime.now().millisecondsSinceEpoch}_${existing.length}';
-    }
-    final sanitized = entry.copyWith(
-      id: targetId,
-      attachedPhotoPaths: safePhotos,
-      isFromPartner: true,
-      status: TimeCapsuleStatus.sealed,
-      clearOpenedAt: true,
-      highlights: const <TextHighlightSpan>[],
-    );
-    final dupIdx = existing.indexWhere((c) => c.id == sanitized.id);
-    if (dupIdx >= 0) {
-      // 幂等防重：若已导入且仍待启封则刷新，若已启封则保持不降级为未拆
-      if (existing[dupIdx].isOpened) {
-        return existing[dupIdx];
+  }) => _mutateCapsules<TimeCapsuleEntry>(
+    () => throw const CapsulePersistenceException(),
+    () async {
+      final existing = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
+      final safePhotos = entry.attachedPhotoPaths
+          .map((p) => p.trim())
+          .where((p) => p.isNotEmpty && _isPublicSafePhotoPath(p))
+          .toList(growable: false);
+      var targetId = entry.id.trim();
+      if (targetId.isEmpty) {
+        targetId =
+            'partner_capsule_${DateTime.now().millisecondsSinceEpoch}_${existing.length}';
       }
-      existing[dupIdx] = sanitized;
-    } else {
-      existing.insert(0, sanitized);
-    }
-    await _updateTimeCapsules(existing, libraryStore: libraryStore);
-    return sanitized;
-  }
+      final sanitized = entry.copyWith(
+        id: targetId,
+        attachedPhotoPaths: safePhotos,
+        isFromPartner: true,
+        status: TimeCapsuleStatus.sealed,
+        clearOpenedAt: true,
+        highlights: const <TextHighlightSpan>[],
+      );
+      final dupIdx = existing.indexWhere((c) => c.id == sanitized.id);
+      if (dupIdx >= 0) {
+        // 幂等防重：若已导入且仍待启封则刷新，若已启封则保持不降级为未拆
+        if (existing[dupIdx].isOpened) {
+          return existing[dupIdx];
+        }
+        existing[dupIdx] = sanitized;
+      } else {
+        existing.insert(0, sanitized);
+      }
+      if (!await _updateTimeCapsules(existing, libraryStore: libraryStore)) {
+        throw const CapsulePersistenceException();
+      }
+      return sanitized;
+    },
+  );
 
   // ==================== 真机内测体验版辅助方法（仅 kWithYouTestLabEnabled 调用） ====================
 
@@ -803,7 +903,7 @@ class RitualsStore extends ChangeNotifier {
     String id, {
     DateTime? now,
     AlbumLibraryStore? libraryStore,
-  }) async {
+  }) => _mutateCapsules<TimeCapsuleEntry?>(() => null, () async {
     final cleanId = id.trim();
     final list = List<TimeCapsuleEntry>.of(_state.parsedTimeCapsules);
     final idx = list.indexWhere((c) => c.id == cleanId);
@@ -813,9 +913,10 @@ class RitualsStore extends ChangeNotifier {
     final dueMs = (now ?? DateTime.now()).millisecondsSinceEpoch - 1000;
     final updated = target.copyWith(unlockAtMs: dueMs > 0 ? dueMs : 1);
     list[idx] = updated;
-    await _updateTimeCapsules(list, libraryStore: libraryStore);
-    return updated;
-  }
+    return await _updateTimeCapsules(list, libraryStore: libraryStore)
+        ? updated
+        : null;
+  });
 
   /// 内测辅助：解除「今日限点亮 1 件」限制（将今日记录的自然日键回调至昨日，不丢失已完成记录）。
   Future<void> debugResetTodayBucketLimit([DateTime? now]) async {
@@ -942,6 +1043,7 @@ class RitualsStore extends ChangeNotifier {
   }
 
   Future<void> _enterStorageFreezeImpl() async {
+    _storageGeneration++;
     _storageFrozen = true;
     _debounce?.cancel();
     _debounce = null;
@@ -966,6 +1068,7 @@ class RitualsStore extends ChangeNotifier {
 
   /// 强制从磁盘重新加载 `rituals_state.json`（用于 `.withyou` 整库备份恢复后同步最新配置）。
   Future<void> reloadFromDisk() async {
+    _storageGeneration++;
     _debounce?.cancel();
     _debounce = null;
     final inFlightFreeze = _enterFreezeFuture;
@@ -980,6 +1083,7 @@ class RitualsStore extends ChangeNotifier {
         await inFlightWrite;
       } catch (_) {}
     }
+    _storageGeneration++;
     _storageFrozen = false;
     _pendingWriteWhileFrozen = false;
     _loadCorrupted = false;
@@ -1143,22 +1247,25 @@ class RitualsStore extends ChangeNotifier {
     }
   }
 
-  Future<bool> _encodeAndWrite(int targetVersion) async {
-    final String payload;
+  Future<String?> _encodeSnapshot(RitualsState snapshot) async {
     try {
-      final snapshotJson = _state.toJson();
       final complexity =
-          _state.timeCapsules.length * 4 +
-          ((_state.bucketList?['completions'] is Map)
-              ? (_state.bucketList!['completions'] as Map).length * 2
+          snapshot.timeCapsules.length * 4 +
+          ((snapshot.bucketList?['completions'] is Map)
+              ? (snapshot.bucketList!['completions'] as Map).length * 2
               : 0);
-      payload = await BackgroundJsonCodec.encode(
-        snapshotJson,
+      return await BackgroundJsonCodec.encode(
+        snapshot.toJson(),
         complexityHint: complexity,
       );
     } catch (_) {
-      return false;
+      return null;
     }
+  }
+
+  Future<bool> _encodeAndWrite(int targetVersion) async {
+    final payload = await _encodeSnapshot(_state);
+    if (payload == null) return false;
     if (_disposed || _loadCorrupted) return false;
     if (_storageFrozen) {
       _pendingWriteWhileFrozen = true;

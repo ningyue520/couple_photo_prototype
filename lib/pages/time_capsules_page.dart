@@ -523,11 +523,8 @@ Future<bool> openTimeCapsuleWithUnifiedReveal(
   final bool resolvedSkipEnvelope =
       skipEnvelopeToLetter ?? (alreadyOpenedLocal && !isReplay);
 
-  var committed = false;
+  final sourceSpaceId = effectiveSpaceStore?.space.spaceId;
   Future<void> commitOpenOnce() async {
-    if (committed || alreadyOpenedLocal || isReplay) return;
-    committed = true;
-
     final String? decodedBody = (decodedPayload?['body'] as String?)?.trim();
     final bool hasDecodedBody = decodedBody != null && decodedBody.isNotEmpty;
     final bool remoteAlreadyOpened =
@@ -589,10 +586,12 @@ Future<bool> openTimeCapsuleWithUnifiedReveal(
                 : null),
     );
 
+    if (openedResult == null) throw const CapsulePersistenceException();
     if (!remoteSyncedByBridge &&
         !remoteAlreadyOpened &&
         effectiveSpaceStore != null &&
         effectiveSpaceStore.isPaired &&
+        effectiveSpaceStore.space.spaceId == sourceSpaceId &&
         effectiveSpaceStore.mergeEngine.capsules.containsKey(baseCapsule.id)) {
       try {
         await effectiveSpaceStore.openRemoteTimeCapsule(baseCapsule.id);
@@ -625,10 +624,23 @@ Future<bool> openTimeCapsuleWithUnifiedReveal(
     onOpenedAsync: ensureOpenedPersisted,
   );
 
-  if (opened && !alreadyOpenedLocal && !isReplay) {
-    await ensureOpenedPersisted();
+  final persistence = openPersistenceFuture;
+  if (persistence != null) {
+    try {
+      await persistence;
+    } on CapsulePersistenceException {
+      if (context.mounted) {
+        GlassToast.show(
+          context,
+          '启封时光胶囊失败，请稍后重试',
+          theme: theme,
+          icon: Icons.error_outline_rounded,
+        );
+      }
+      return false;
+    }
   }
-  return opened;
+  return opened || persistence != null;
 }
 
 /// 打开「火漆时光胶囊信 · 主珍藏馆」独立二级页（双 Tab：待启封 / 已启封珍藏）。
@@ -1305,6 +1317,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage>
   }) async {
     final coupleStore = widget.coupleSpaceStore;
     final bridge = widget.coupleLibraryBridge;
+    final sourceSpaceId = coupleStore?.space.spaceId;
     final remoteAlreadyOpened =
         coupleStore?.mergeEngine.capsules[capsule.id]?.isOpened == true;
 
@@ -1373,6 +1386,7 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage>
         !remoteAlreadyOpened &&
         coupleStore != null &&
         coupleStore.isPaired &&
+        coupleStore.space.spaceId == sourceSpaceId &&
         coupleStore.mergeEngine.capsules.containsKey(capsule.id)) {
       try {
         await coupleStore.openRemoteTimeCapsule(capsule.id);
@@ -1502,7 +1516,8 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage>
         early: true,
         now: _now,
       );
-      if (!mounted || updated == null) return;
+      if (!mounted) return;
+      if (updated == null) throw const CapsulePersistenceException();
       await showTimeCapsuleRevealExperience(
         context,
         theme: _activeTheme,
@@ -1767,14 +1782,46 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage>
         },
       );
       if (!mounted || ok != true) return;
-      // 持久化记录远端屏蔽墓碑，防止本地删除或应用重启后远端胶囊回流复活。
+      final spaceKey = _currentSpaceKey;
+      final store = widget.ritualsStore;
+      final coupleStore = widget.coupleSpaceStore;
+      final hasLocalCapsule = store.timeCapsuleById(capsule.id) != null;
+      final deleted = hasLocalCapsule
+          ? await store.deleteTimeCapsule(
+              capsule.id,
+              libraryStore: widget.libraryStore,
+              currentExternalVoiceFileNames: () {
+                final interactions = widget.interactionStore;
+                if (!mounted ||
+                    _currentSpaceKey != spaceKey ||
+                    coupleStore == null ||
+                    !coupleStore.isLoaded ||
+                    coupleStore.loadFailed ||
+                    coupleStore.isStorageFrozen ||
+                    widget.libraryStore.isStorageFrozen ||
+                    interactions == null ||
+                    !interactions.isLoaded ||
+                    interactions.hasUnpersistedChanges) {
+                  return null;
+                }
+                return <String>{
+                  ...interactions.allVoiceFileNames,
+                  ...coupleStore.allReferencedExchangeVoiceFileNames,
+                };
+              },
+            )
+          : coupleStore?.mergeEngine.capsules.containsKey(capsule.id) == true;
+      if (!mounted || _currentSpaceKey != spaceKey) return;
+      if (!deleted) {
+        GlassToast.show(
+          context,
+          '删除时光胶囊失败，请稍后重试',
+          theme: _activeTheme,
+          icon: Icons.error_outline_rounded,
+        );
+        return;
+      }
       _markRemoteCapsuleDeleted(capsule.id);
-      await widget.ritualsStore.deleteTimeCapsule(
-        capsule.id,
-        libraryStore: widget.libraryStore,
-        externalReferencedVoiceFileNames:
-            widget.interactionStore?.allVoiceFileNames ?? const <String>{},
-      );
       if (mounted) {
         _syncCountdownTicker();
         setState(() {});
@@ -2718,15 +2765,18 @@ class _TimeCapsulesPageState extends State<TimeCapsulesPage>
                         key: ValueKey<String>('capsule_test_make_due_${c.id}'),
                         onTap: () async {
                           V3HapticsBridge.trigger('light_tap');
-                          await widget.ritualsStore.debugMakeCapsuleDueNow(
-                            c.id,
-                            now: _now,
-                            libraryStore: widget.libraryStore,
-                          );
+                          final updated = await widget.ritualsStore
+                              .debugMakeCapsuleDueNow(
+                                c.id,
+                                now: _now,
+                                libraryStore: widget.libraryStore,
+                              );
                           if (!mounted) return;
                           GlassToast.show(
                             context,
-                            '已模拟到期：可立即破蜡，或退回首页验证自动弹出',
+                            updated == null
+                                ? '模拟到期失败，请稍后重试'
+                                : '已模拟到期：可立即破蜡，或退回首页验证自动弹出',
                             theme: theme,
                             icon: Icons.science_outlined,
                           );

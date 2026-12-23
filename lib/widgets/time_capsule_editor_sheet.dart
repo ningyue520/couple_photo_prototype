@@ -650,20 +650,26 @@ class _TimeCapsuleEditorSheetBodyState
 
       TimeCapsuleEntry? createdEntry;
       CoupleCapsuleDeliveryStatus? deliveryStatus;
+      var localWriteFailed = false;
 
       Future<bool> persistAndDeliver() async {
-        createdEntry ??= await widget.ritualsStore.addTimeCapsule(
-          title: title,
-          body: body,
-          unlockAt: targetUnlock,
-          sealStyle: _sealStyle,
-          senderLabel: sender,
-          attachedPhotoPaths: _selectedPhotoPaths,
-          linkedAnniversaryTitle: _linkedAnniversaryTitle,
-          voiceNote: resolvedVoiceNote,
-          createdAt: now,
-          libraryStore: widget.libraryStore,
-        );
+        try {
+          createdEntry ??= await widget.ritualsStore.addTimeCapsule(
+            title: title,
+            body: body,
+            unlockAt: targetUnlock,
+            sealStyle: _sealStyle,
+            senderLabel: sender,
+            attachedPhotoPaths: _selectedPhotoPaths,
+            linkedAnniversaryTitle: _linkedAnniversaryTitle,
+            voiceNote: resolvedVoiceNote,
+            createdAt: now,
+            libraryStore: widget.libraryStore,
+          );
+        } on CapsulePersistenceException {
+          localWriteFailed = true;
+          rethrow;
+        }
         _committed = true;
         final entry = createdEntry!;
 
@@ -744,6 +750,7 @@ class _TimeCapsuleEditorSheetBodyState
           onConfirm: persistAndDeliver,
         );
         if (!mounted) return;
+        if (localWriteFailed) throw const CapsulePersistenceException();
         // 若本地胶囊已安全落盘但远端投递失败，直接退出并由宿主弹明确提醒，不滞留编辑页导致重复建信。
         if (!confirmed &&
             createdEntry != null &&

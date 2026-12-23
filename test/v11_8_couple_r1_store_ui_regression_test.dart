@@ -796,7 +796,19 @@ void main() {
           extractPalette: _stubPalette,
           useDetailedStorage: false,
         );
-        final rit = RitualsStore();
+        const storage = MethodChannel('test/r1_capsule_storage');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        String? saved;
+        messenger.setMockMethodCallHandler(storage, (call) async {
+          if (call.method == 'writeDetailed') {
+            saved = call.arguments['content'] as String;
+            return {'ok': true};
+          }
+          return {'ok': true, 'exists': saved != null, 'content': saved};
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(storage, null));
+        final rit = RitualsStore(storageChannel: storage);
         final myCapsule = await rit.addTimeCapsule(
           title: '我写的明信片',
           body: '来年一起看海',
@@ -1955,6 +1967,39 @@ void main() {
           contains('vn_r3_boot_0001.m4a'),
         );
 
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 4));
+
+        // A healthy couple snapshot cannot substitute for unreadable capsules.
+        const broken = MethodChannel('test/r1_broken_rituals');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(broken, (call) async {
+          if (call.method == 'readDetailed') return {'ok': false};
+          throw StateError('Damaged capsule state must not be overwritten');
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(broken, null));
+        final damaged = RitualsStore(storageChannel: broken);
+        addTearDown(damaged.dispose);
+        storageCalls.clear();
+        await tester.pumpWidget(
+          CouplePhotoApp(
+            skipIntro: true,
+            maintenanceDelay: const Duration(milliseconds: 20),
+            albumOverride: seeded.store.albums.first,
+            libraryStoreOverride: seeded.store,
+            ritualsStoreOverride: damaged,
+            vaultStoreOverride: vault,
+            coupleSpaceStoreOverride: slowCoupleStore,
+            launchIntentStreamOverride: const Stream<Map<String, dynamic>>.empty(),
+          ),
+        );
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(damaged.isLoadCorrupted, isTrue);
+        expect(storageCalls, contains('getDeviceMemoryTier'));
+        expect(delegate.pruneCallCount, 1);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds: 4));
       },

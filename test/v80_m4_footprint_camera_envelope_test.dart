@@ -67,7 +67,7 @@ void main() {
           return true;
         case 'writeDetailed':
           memoryStorage[fileName] = args?['content']?.toString() ?? '';
-          return <String, dynamic>{'status': 'ok', 'committed': true};
+          return <String, dynamic>{'ok': true, 'status': 'ok', 'committed': true};
         case 'enterStorageFreeze':
         case 'exitStorageFreeze':
           return true;

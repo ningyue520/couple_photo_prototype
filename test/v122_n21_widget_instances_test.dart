@@ -32,7 +32,17 @@ void main() {
 
   setUp(() {
     library = AlbumLibraryStore();
-    store = RitualsStore(widgetChannel: channel);
+    const storage = MethodChannel('n21/rituals-storage');
+    String? saved;
+    messenger.setMockMethodCallHandler(storage, (call) async {
+      if (call.method == 'writeDetailed') {
+        saved = call.arguments['content'] as String;
+        return {'ok': true};
+      }
+      return {'ok': true, 'exists': saved != null, 'content': saved};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(storage, null));
+    store = RitualsStore(storageChannel: storage, widgetChannel: channel);
     cats = library.createAlbum(
       title: '猫咪',
       initialPhotos: [photo('cat'), photo('kitten')],
@@ -245,6 +255,47 @@ void main() {
       messenger.setMockMethodCallHandler(storage, null);
     },
   );
+
+  test('a rejected seal restores the previous widget photo pool', () async {
+    const storage = MethodChannel('n21/rejected-storage');
+    final release = Completer<void>();
+    messenger.setMockMethodCallHandler(storage, (call) async {
+      if (call.method == 'writeDetailed') {
+        await release.future;
+        return {'ok': false};
+      }
+      return {'ok': true, 'exists': false};
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(storage, null));
+    store.dispose();
+    store = RitualsStore(storageChannel: storage, widgetChannel: channel);
+    await store.load();
+    final hidden = Completer<void>();
+    final visible = <bool>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'listWidgetInstances') return live;
+      if (call.method == 'syncWidgetSnapshot') {
+        final photos = call.arguments['photos'] as List;
+        visible.add(photos.any((photo) => photo['id'] == 'cat'));
+        if (!hidden.isCompleted) hidden.complete();
+      }
+      return true;
+    });
+    final pending = store.addTimeCapsule(
+      title: 'surprise',
+      body: 'private',
+      unlockAt: DateTime.now().add(const Duration(days: 1)),
+      attachedPhotoPaths: [cats.photos.first.assetPath],
+      libraryStore: library,
+    );
+    await hidden.future.timeout(const Duration(seconds: 5));
+    expect(visible, [false]);
+    expect(store.timeCapsules, isEmpty);
+    release.complete();
+    await expectLater(pending, throwsA(isA<CapsulePersistenceException>()));
+    expect(visible.last, isTrue);
+    expect(store.timeCapsules, isEmpty);
+  });
 
   test('clock switches default off and persist independently', () {
     final defaults = LibraryThemePreferences.fromJson({});

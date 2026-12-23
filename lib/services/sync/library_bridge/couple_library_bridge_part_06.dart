@@ -835,6 +835,12 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
         libraryStore: libraryStore,
         resolvedBody: decrypted?.body,
       );
+      if (opened == null &&
+          (!existing.hasSealedCiphertext ||
+              decrypted?.body.trim().isNotEmpty == true) &&
+          (!openedEarly || existing.canEarlyOpen)) {
+        throw const CapsulePersistenceException();
+      }
       if (opened != null &&
           _isCurrentSpace(sourceSpaceId) &&
           opened.voiceNote != null) {
@@ -1102,8 +1108,8 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
               : null;
           // 安全红线：伴侣远程火漆胶囊在正式破蜡启封前严禁解密明文 `body` 落盘，
           // 仅落密文封装 `sealedCiphertextB64`，待 `openPartnerTimeCapsuleAndSync` 启封瞬间再解密。
-          unawaited(
-            ritualsStore!.importPartnerCapsule(
+          _runLegacyCapsuleProjection(
+            () => ritualsStore!.importPartnerCapsule(
               TimeCapsuleEntry(
                 id: op.entityId,
                 title: title,
@@ -1137,7 +1143,7 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
             final openedEarly =
                 existing.unlockAtMs > 0 &&
                 openedAt.millisecondsSinceEpoch < existing.unlockAtMs;
-            unawaited(() async {
+            _runLegacyCapsuleProjection(() async {
               final decrypted =
                   await _resolveAndHydratePartnerCapsuleBeforeOpen(existing);
               if (_disposed || ritualsStore == null) return;
@@ -1148,7 +1154,7 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
                 libraryStore: libraryStore,
                 resolvedBody: decrypted?.body,
               );
-            }());
+            });
           }
         }
 
@@ -1165,6 +1171,18 @@ extension CoupleLibraryBridgePart06 on CoupleLibraryBridge {
       default:
         break;
     }
+  }
+
+  void _runLegacyCapsuleProjection(Future<void> Function() project) {
+    unawaited(
+      project().onError<CapsulePersistenceException>((error, stack) {
+        DiagnosticLogService.instance.record(
+          module: 'sync_bridge',
+          action: 'persist_capsule_projection',
+          code: 'io_error',
+        );
+      }),
+    );
   }
 
   // ==================== 内部工具与安全检查 ====================

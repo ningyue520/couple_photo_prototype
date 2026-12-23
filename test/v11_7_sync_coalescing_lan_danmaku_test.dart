@@ -120,6 +120,7 @@ void main() {
             case 'readDetailed':
               return <String, Object?>{
                 'ok': true,
+                'exists': memoryFiles.containsKey(fileName),
                 'content': memoryFiles[fileName],
               };
             case 'write':

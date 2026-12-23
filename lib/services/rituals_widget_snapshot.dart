@@ -124,7 +124,10 @@ extension RitualsWidgetSync on RitualsStore {
         .map((p) => p.assetPath)
         .toSet();
     final sealedPaths = <String>{};
-    for (final capsule in sealedTimeCapsules) {
+    for (final capsule in [
+      ...sealedTimeCapsules,
+      ..._pendingWidgetSealedCapsules,
+    ]) {
       for (final path in capsule.attachedPhotoPaths) {
         sealedPaths.add(path);
         sealedPaths.add(PhotoImageProviders.resolveEffectivePath(path));

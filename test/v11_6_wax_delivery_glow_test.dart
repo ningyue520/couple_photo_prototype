@@ -95,6 +95,15 @@ void _installChannelMocks({
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final Map<String, String> kv = <String, String>{};
   messenger.setMockMethodCallHandler(_storageChannel, (call) async {
+    if (call.method == 'readDetailed' || call.method == 'writeDetailed') {
+      final args = call.arguments as Map;
+      final file = args['fileName'] as String;
+      if (call.method == 'writeDetailed') {
+        kv[file] = args['content'] as String;
+        return {'ok': true};
+      }
+      return {'ok': true, 'exists': kv.containsKey(file), 'content': kv[file]};
+    }
     if (call.method == 'readJson') {
       final key = (call.arguments as Map<Object?, Object?>)['key'] as String;
       return kv[key];

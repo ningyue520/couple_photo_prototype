@@ -323,6 +323,15 @@ void _installBasePlatformStubs({
         });
 
   messenger.setMockMethodCallHandler(_kStorageChannel, (call) async {
+    if (call.method == 'readDetailed' || call.method == 'writeDetailed') {
+      final args = call.arguments as Map;
+      final file = args['fileName'] as String;
+      if (call.method == 'writeDetailed') {
+        kv[file] = args['content'] as String;
+        return {'ok': true};
+      }
+      return {'ok': true, 'exists': kv.containsKey(file), 'content': kv[file]};
+    }
     final args = call.arguments is Map
         ? Map<Object?, Object?>.from(call.arguments as Map)
         : const <Object?, Object?>{};

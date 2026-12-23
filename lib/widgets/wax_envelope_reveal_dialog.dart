@@ -452,6 +452,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
   bool _startedReveal = false;
   bool _interactiveReadingReady = false;
   bool _hasNotifiedOpen = false;
+  bool _openPersistenceSucceeded = false;
   bool _exportingLetter = false;
   bool _importingPhotos = false;
   Timer? _crackHapticTimer;
@@ -563,8 +564,8 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
 
   void _onRevealStatus(AnimationStatus status) {
     if (status == AnimationStatus.completed && mounted) {
-      setState(() => _interactiveReadingReady = true);
       _notifyOpenedOnce();
+      setState(() => _interactiveReadingReady = _openPersistenceSucceeded);
     }
   }
 
@@ -573,13 +574,24 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
     _hasNotifiedOpen = true;
     widget.onOpened?.call();
     final asyncCallback = widget.onOpenedAsync;
-    if (asyncCallback != null) {
-      _openPersistenceFuture = Future<void>.sync(asyncCallback).catchError((
-        Object _,
-      ) {
-        // 兜底吸收启封落盘异常，避免未捕获异步错误；后续高亮写入将由 RitualsStore 校验失败并自动回滚。
-      });
+    if (asyncCallback == null) {
+      _openPersistenceSucceeded = true;
+      return;
     }
+    _openPersistenceFuture = Future<void>.sync(asyncCallback).then<void>(
+      (_) {
+        if (!mounted) return;
+        setState(() {
+          _openPersistenceSucceeded = true;
+          _interactiveReadingReady = _revealCtrl.isCompleted;
+        });
+      },
+      onError: (Object _, StackTrace _) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop(false);
+        }
+      },
+    );
   }
 
   void _scheduleThreeStageHaptics() {
@@ -611,7 +623,7 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
 
     if (reduceMotion) {
       _revealCtrl.value = 1.0;
-      setState(() => _interactiveReadingReady = true);
+      setState(() => _interactiveReadingReady = _openPersistenceSucceeded);
       return;
     }
 
@@ -962,7 +974,8 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
         }
         _highlightScope.clearFocus();
         if (_startedReveal || widget.skipEnvelopeToLetter) {
-          Navigator.of(context).pop(true);
+          Navigator.of(context)
+              .pop(_openPersistenceSucceeded || widget.skipEnvelopeToLetter);
         } else {
           if (!widget.isReplay) {
             widget.onLater?.call();
@@ -1012,7 +1025,8 @@ class _WaxEnvelopeRevealOverlayState extends State<_WaxEnvelopeRevealOverlay>
                   final letterSettleT =
                       ((t - 0.80) / 0.20).clamp(0.0, 1.0);
                   final showFullCanvas =
-                      _interactiveReadingReady || t >= 0.80;
+                      _interactiveReadingReady ||
+                      (_openPersistenceSucceeded && t >= 0.80);
 
                   return Stack(
                     fit: StackFit.expand,
