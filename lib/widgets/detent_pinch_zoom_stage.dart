@@ -590,6 +590,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   double _anchorContinuousIndex = 0.0;
   double _pinchStartDistance = 0.0;
   Offset _pinchStartCenter = Offset.zero;
+  Offset _pinchAnchorOffset = Offset.zero;
   Offset _pinchBaseTranslation = Offset.zero;
   Alignment _pinchAnchorFocal = Alignment.center;
   double _lastContinuousIndex = 0.0;
@@ -1071,6 +1072,8 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   void _cancelActivePinchImmediate() {
     if (_controller.progress.isPinching) widget.onPinchEnd?.call();
     _activePointers.clear();
+    _pinchAnchorOffset = Offset.zero;
+    _pinchBaseTranslation = Offset.zero;
     _settleToken++;
     _signalSettleTimer?.cancel();
     _signalSettleTimer = null;
@@ -1100,6 +1103,8 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   void _abortPinchFromDidUpdate() {
     final wasPinching = _controller.progress.isPinching;
     _activePointers.clear();
+    _pinchAnchorOffset = Offset.zero;
+    _pinchBaseTranslation = Offset.zero;
     _settleToken++;
     _signalSettleTimer?.cancel();
     _signalSettleTimer = null;
@@ -1162,8 +1167,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       _anchorContinuousIndex = resumingFromSettle
           ? prev.continuousIndex
           : safeCommitted.toDouble();
-      final focalAlign = _focalAlignmentFor(center);
-      _pinchAnchorFocal = focalAlign;
+      Alignment focalAlign = _focalAlignmentFor(center);
       final List<PinchZoomDetent<T>> activeDetents =
           List<PinchZoomDetent<T>>.unmodifiable(widget.detents);
       final double initialScale = reduceMotion
@@ -1176,41 +1180,45 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       Offset initialDisplayTranslation = Offset.zero;
       if (resumingFromSettle && !reduceMotion) {
         if (_isAlbumGridMode) {
-          // 归位半途接管：按矩阵代数等价公式转换焦点与平移，并用逆软限幅保存线性基底，
-          // 保证接管瞬间及后续零增量移动 0 跳变、不二次压缩。
+          // 归位半途接管：反解第二次落点在未缩放布局坐标系中的精确内容坐标 contentPx，
+          // 令新锚点对齐 contentPx、新平移补偿为 localCenter - contentPx：
+          // 1) 接管瞬间矩阵与旧矩阵严格恒等（全屏 0 跳变，绝不截断）；
+          // 2) 后续继续缩放或反向换列（scale 突变）时，新落点始终锁定在 localCenter（0 跳变）；
+          // 3) 将接管补偿存入 _pinchAnchorOffset，后续本轮新增拖动从 Offset.zero 单独限幅。
           final renderObj = context.findRenderObject();
-          if (renderObj is RenderBox && renderObj.hasSize) {
-            final Offset oldFocalPx = prev.focalAlignment.alongSize(
-              renderObj.size,
+          if (renderObj is RenderBox &&
+              renderObj.hasSize &&
+              initialScale.abs() > 1e-4) {
+            final Size size = renderObj.size;
+            final Offset localCenter = renderObj.globalToLocal(center);
+            final Offset oldFocalPx = prev.focalAlignment.alongSize(size);
+            final Offset contentPx =
+                (localCenter -
+                    oldFocalPx * (1.0 - initialScale) -
+                    prev.focalTranslation) /
+                initialScale;
+            final double w = math.max(1.0, size.width);
+            final double h = math.max(1.0, size.height);
+            focalAlign = Alignment(
+              (contentPx.dx / w) * 2.0 - 1.0,
+              (contentPx.dy / h) * 2.0 - 1.0,
             );
-            final Offset newFocalPx = focalAlign.alongSize(renderObj.size);
-            initialDisplayTranslation =
-                prev.focalTranslation +
-                (oldFocalPx - newFocalPx) * (1.0 - initialScale);
+            initialDisplayTranslation = localCenter - contentPx;
           } else {
             initialDisplayTranslation = prev.focalTranslation;
           }
-          initialDisplayTranslation = Offset(
-            initialDisplayTranslation.dx.clamp(
-              -_albumMaxPanX * 0.995,
-              _albumMaxPanX * 0.995,
-            ),
-            initialDisplayTranslation.dy.clamp(
-              -_albumMaxPanY * 0.995,
-              _albumMaxPanY * 0.995,
-            ),
-          );
-          _pinchBaseTranslation = Offset(
-            _invSoftClamp(initialDisplayTranslation.dx, _albumMaxPanX),
-            _invSoftClamp(initialDisplayTranslation.dy, _albumMaxPanY),
-          );
+          _pinchAnchorOffset = initialDisplayTranslation;
+          _pinchBaseTranslation = Offset.zero;
         } else {
+          _pinchAnchorOffset = Offset.zero;
           initialDisplayTranslation = prev.focalTranslation;
           _pinchBaseTranslation = prev.focalTranslation;
         }
       } else {
+        _pinchAnchorOffset = Offset.zero;
         _pinchBaseTranslation = Offset.zero;
       }
+      _pinchAnchorFocal = focalAlign;
       _resetVelocitySamples(
         event.timeStamp.inMicroseconds,
         _anchorContinuousIndex,
@@ -1281,6 +1289,8 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }) {
     _signalSettleTimer?.cancel();
     _settleToken++;
+    _pinchAnchorOffset = Offset.zero;
+    _pinchBaseTranslation = Offset.zero;
     if (_settleCtrl.isAnimating) {
       _settleCtrl.stop();
     }
@@ -1510,16 +1520,17 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     final Offset focalTrans = reduceMotion
         ? Offset.zero
         : (_isAlbumGridMode
-              ? Offset(
-                  _softClamp(
-                    _pinchBaseTranslation.dx + rawDrift.dx * 0.62,
-                    _albumMaxPanX,
-                  ),
-                  _softClamp(
-                    _pinchBaseTranslation.dy + rawDrift.dy * 0.68,
-                    _albumMaxPanY,
-                  ),
-                )
+              ? _pinchAnchorOffset +
+                    Offset(
+                      _softClamp(
+                        _pinchBaseTranslation.dx + rawDrift.dx * 0.62,
+                        _albumMaxPanX,
+                      ),
+                      _softClamp(
+                        _pinchBaseTranslation.dy + rawDrift.dy * 0.68,
+                        _albumMaxPanY,
+                      ),
+                    )
               : Offset(
                   (_pinchBaseTranslation.dx + rawDrift.dx * 0.24).clamp(
                     -26.0,
@@ -1564,13 +1575,18 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       final current = _controller.progress;
       _pinchStartDistance = math.max(DetentPinchMath.minAnchorDistance, dist);
       _pinchStartCenter = center;
-      // 反解回未限幅线性基底，避免重锚后再次经过 _softClamp 造成反跳。
-      _pinchBaseTranslation = _isAlbumGridMode
-          ? Offset(
-              _invSoftClamp(current.focalTranslation.dx, _albumMaxPanX),
-              _invSoftClamp(current.focalTranslation.dy, _albumMaxPanY),
-            )
-          : current.focalTranslation;
+      // 仅对本轮新增拖动分量反解线性基底，完整保留换区接管的 _pinchAnchorOffset，
+      // 避免重锚后再次经过 _softClamp 造成反跳或截断。
+      if (_isAlbumGridMode) {
+        final Offset currentDrag =
+            current.focalTranslation - _pinchAnchorOffset;
+        _pinchBaseTranslation = Offset(
+          _invSoftClamp(currentDrag.dx, _albumMaxPanX),
+          _invSoftClamp(currentDrag.dy, _albumMaxPanY),
+        );
+      } else {
+        _pinchBaseTranslation = current.focalTranslation;
+      }
       _pinchAnchorFocal = current.focalAlignment;
       _anchorContinuousIndex = current.continuousIndex;
       _resetVelocitySamples(

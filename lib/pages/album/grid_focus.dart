@@ -72,7 +72,7 @@ class _GridFocus {
   final int localIndex;
   final int groupLength;
   final List<int> precedingCounts;
-  final Offset fraction;
+  Offset fraction;
   double width;
   int columns;
   double scroll;
@@ -192,15 +192,18 @@ class _GridFocus {
     return remaining.abs() >= 0.25;
   }
 
-  /// 在原地重锚已有焦点实例：无需 setState 重建或重置 _rowSettle.value，
-  /// 彻底避免半归位期间（如 50ms / 105ms）再捏原图时旧 AnimatedBuilder 跳变。
+  /// 在原地重锚已有焦点实例：根据第二次落点及当前绘制坐标同步更新图内比例，
+  /// 无需 setState 重建或重置 _rowSettle.value，保证落指及反向换列均 < 1px 跳变。
   void reanchorInPlace({
     required int nextColumns,
     required int nextDetentIndex,
     required double nextScroll,
     required double remainingDx,
+    required Offset nextFraction,
+    double? nextWidth,
   }) {
-    width = tileWidth(nextColumns);
+    fraction = nextFraction;
+    width = nextWidth ?? tileWidth(nextColumns);
     columns = nextColumns;
     scroll = nextScroll;
     activeColumns = nextColumns;

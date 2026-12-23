@@ -1454,4 +1454,210 @@ void main() {
       },
     );
   });
+
+  group('Stage4 R2 review regressions: distant takeover & off-center in-place re-grab', () {
+    testWidgets(
+      'distant region takeover preserves exact transform on contact, first micro-move, subsequent clamped drag, and 3-to-2 reanchor',
+      (tester) async {
+        await _pumpAlbumGrid(tester, size: const Size(392, 800));
+        final id = _pickCenterCardId(tester, modulo: 3, remainder: 1);
+        const firstCenter = Offset(196, 180);
+
+        final a = await tester.startGesture(
+          firstCenter - const Offset(90, 0),
+          pointer: 901,
+        );
+        final b = await tester.startGesture(
+          firstCenter + const Offset(90, 0),
+          pointer: 902,
+        );
+        await tester.pump();
+        final d = _solveDistance(targetZ: 0.47, anchorIndex: 1.0);
+        await a.moveTo(firstCenter - Offset(d / 2, 0));
+        await b.moveTo(firstCenter + Offset(d / 2, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+        await a.up();
+        await b.up();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 30));
+
+        // 1) 换区域落指（392x800 下端 (196, 700)）：不移动、不推进动画，画面零跳变
+        final beforeContact = _cardRect(tester, id).center;
+        const secondCenter = Offset(196, 700);
+        final x = await tester.startGesture(
+          secondCenter - const Offset(90, 0),
+          pointer: 903,
+        );
+        final y = await tester.startGesture(
+          secondCenter + const Offset(90, 0),
+          pointer: 904,
+        );
+        await tester.pump();
+        final afterContact = _cardRect(tester, id).center;
+        expect(_gridColumns(tester), 3);
+        expect(
+          (afterContact - beforeContact).distance,
+          lessThan(0.5),
+          reason: '远距离换区域接管落指瞬间不得因平移限幅截断产生跳变',
+        );
+
+        // 2) 首次微移（两指共同下移 0.2px）：不得反跳，仅顺向跟随极小位移
+        await x.moveBy(const Offset(0, 0.2));
+        await y.moveBy(const Offset(0, 0.2));
+        await tester.pump(const Duration(milliseconds: 16));
+        final afterMicroMove = _cardRect(tester, id).center;
+        expect(
+          (afterMicroMove - afterContact).distance,
+          lessThan(0.5),
+          reason: '接管后首次微移不得发生二次限幅反跳',
+        );
+        expect(
+          afterMicroMove.dy - afterContact.dy,
+          greaterThanOrEqualTo(-0.01),
+          reason: '接管后首次向下微移不得反向跳动',
+        );
+
+        // 3) 后续大距离同步新增拖动（分步在视口内向上平滑拖 180px，避免单指瞬移引入虚假指距变化）：
+        //    新增拖动分量独立受到软限幅保护（不超过 _albumMaxPanY = 56）
+        for (var step = 0; step < 12; step++) {
+          await x.moveBy(const Offset(0, -15));
+          await y.moveBy(const Offset(0, -15));
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        expect(_gridColumns(tester), 3);
+        final afterBigDrag = _cardRect(tester, id).center;
+        final addedDragDy = afterContact.dy - afterBigDrag.dy;
+        expect(addedDragDy, greaterThan(45.0));
+        expect(
+          addedDragDy,
+          lessThanOrEqualTo(56.5),
+          reason: '接管后新增拖动分量仍需独立限幅，不能无界漂移',
+        );
+
+        // 4) 接管+大拖动后第 3 指介入再抬起（3->2 重锚）+ 首次微移：仍不反跳
+        final beforeThird = _cardRect(tester, id).center;
+        final z = await tester.startGesture(
+          const Offset(240, 480),
+          pointer: 905,
+        );
+        await tester.pump();
+        await z.up();
+        await tester.pump();
+        await x.moveBy(const Offset(0, -0.2));
+        await y.moveBy(const Offset(0, -0.2));
+        await tester.pump(const Duration(milliseconds: 16));
+        final afterThirdMicro = _cardRect(tester, id).center;
+        expect(
+          (afterThirdMicro - beforeThird).distance,
+          lessThan(0.5),
+          reason: '远距离接管叠加 3->2 重锚后首次微移不得反跳',
+        );
+
+        await x.up();
+        await y.up();
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 900));
+      },
+    );
+
+    testWidgets(
+      're-grabbing settling photo at off-center points (vertical, horizontal, diagonal) and crossing back preserves new focal point < 1px',
+      (tester) async {
+        final offsets = <Offset>[
+          Offset.zero,
+          const Offset(0, 55),
+          const Offset(0, -55),
+          const Offset(45, 0),
+          const Offset(-45, 0),
+          const Offset(40, 50),
+          const Offset(-40, -50),
+        ];
+        var nextPtr = 920;
+        for (final delta in offsets) {
+          await _pumpAlbumGrid(tester, size: const Size(392, 800));
+          final focalId = _pickCenterCardId(tester, modulo: 3, remainder: 1);
+          final startCenter = _cardRect(tester, focalId).center;
+
+          final g1 = await tester.startGesture(
+            startCenter - const Offset(90, 0),
+            pointer: nextPtr++,
+          );
+          final g2 = await tester.startGesture(
+            startCenter + const Offset(90, 0),
+            pointer: nextPtr++,
+          );
+          await tester.pump();
+          final dPartial2 = _solveDistance(targetZ: 0.20, anchorIndex: 1.0);
+          await g1.moveTo(startCenter - Offset(dPartial2 / 2, 0));
+          await g2.moveTo(startCenter + Offset(dPartial2 / 2, 0));
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(_gridColumns(tester), 2);
+          await g1.up();
+          await g2.up();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 105));
+
+          final preGrabRect = _cardRect(tester, focalId);
+          final heldPoint = preGrabRect.center + delta;
+          final r1 = await tester.startGesture(
+            heldPoint - const Offset(90, 0),
+            pointer: nextPtr++,
+          );
+          final r2 = await tester.startGesture(
+            heldPoint + const Offset(90, 0),
+            pointer: nextPtr++,
+          );
+          await tester.pump();
+          expect(_gridColumns(tester), 2);
+
+          final startRect = _cardRect(tester, focalId);
+          expect(
+            (startRect.center - preGrabRect.center).distance,
+            lessThan(0.5),
+            reason: '同图换点 $delta 落指瞬间不得跳变',
+          );
+          final fx = (heldPoint.dx - startRect.left) / startRect.width;
+          final fy = (heldPoint.dy - startRect.top) / startRect.height;
+
+          var switched = false;
+          for (var i = 0; i < 150; i++) {
+            final dist = i < 25 ? 180.0 - i : 155.0 - (i - 25) * 0.05;
+            if (dist < 149) fail('No reverse switch for offset $delta');
+            final prevCols = _gridColumns(tester);
+            final before = _cardRect(tester, focalId);
+            await r1.moveTo(heldPoint - Offset(dist / 2, 0));
+            await r2.moveTo(heldPoint + Offset(dist / 2, 0));
+            await tester.pump(const Duration(milliseconds: 16));
+            final after = _cardRect(tester, focalId);
+            if (prevCols != _gridColumns(tester)) {
+              switched = true;
+              final jumpX =
+                  (after.left + fx * after.width) -
+                  (before.left + fx * before.width);
+              final jumpY =
+                  (after.top + fy * after.height) -
+                  (before.top + fy * before.height);
+              expect(
+                jumpX.abs(),
+                lessThan(1.0),
+                reason: '同图换点 $delta 反向换列横向新落点位移须 < 1px',
+              );
+              expect(
+                jumpY.abs(),
+                lessThan(1.0),
+                reason: '同图换点 $delta 反向换列纵向新落点位移须 < 1px',
+              );
+              break;
+            }
+          }
+          expect(switched, isTrue);
+          expect(_gridColumns(tester), 3);
+          await r1.cancel();
+          await r2.cancel();
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(milliseconds: 900));
+        }
+      },
+    );
+  });
 }

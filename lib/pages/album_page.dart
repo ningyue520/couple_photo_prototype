@@ -154,23 +154,32 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       if (box is RenderBox &&
           box.attached &&
           box.hasSize &&
-          box.size.contains(box.globalToLocal(center)) &&
+          !box.size.isEmpty &&
           _scrollController.positions.length == 1) {
-        // 半归位期间重新捏住同一张照片：原地重锚已有焦点实例且不修改 _rowSettle.value，
-        // 保证 50ms/105ms/任意时刻再捏原图 0 rebuild、0 跳变，且后续跨档持续锚定。
-        final double remainingDx = previous.currentShift(
-          _pinchProgressListenable?.value,
-          _rowSettle.value,
-        );
-        _rowSettle.stop();
-        previous.reanchorInPlace(
-          nextColumns: columns,
-          nextDetentIndex: detentIndex,
-          nextScroll: _scrollController.offset,
-          remainingDx: remainingDx,
-        );
-        _focus = previous;
-        return;
+        final Offset localPoint = box.globalToLocal(center);
+        if (box.size.contains(localPoint)) {
+          // 半归位期间重新捏住同一张照片：根据第二次落点与当前绘制坐标重算图内比例，
+          // 原地重锚已有焦点实例且不修改 _rowSettle.value，保证落指与反向换列均零跳变。
+          final double remainingDx = previous.currentShift(
+            _pinchProgressListenable?.value,
+            _rowSettle.value,
+          );
+          final Offset nextFraction = Offset(
+            (localPoint.dx / box.size.width).clamp(0.0, 1.0),
+            (localPoint.dy / box.size.height).clamp(0.0, 1.0),
+          );
+          _rowSettle.stop();
+          previous.reanchorInPlace(
+            nextColumns: columns,
+            nextDetentIndex: detentIndex,
+            nextScroll: _scrollController.offset,
+            remainingDx: remainingDx,
+            nextFraction: nextFraction,
+            nextWidth: box.size.width,
+          );
+          _focus = previous;
+          return;
+        }
       }
     }
     // 换捏另一张照片时，若旧焦点行仍在平滑归位，保持其继续平滑收尾而非突兀归零，
