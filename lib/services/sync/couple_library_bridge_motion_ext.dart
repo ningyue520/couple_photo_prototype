@@ -33,7 +33,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
     String path, {
     required String albumId,
     required String photoId,
-  }) async {
+  }) => libraryStore.withMotionFileAccess(() async {
     final clean = path.trim();
     if (clean.isEmpty) return;
     try {
@@ -57,12 +57,11 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
           return;
         }
       }
-      // Keep the final reference scan and unlink in one isolate turn.
-      file.deleteSync();
+      await file.delete();
     } catch (_) {
       // Preserve inaccessible files for later maintenance.
     }
-  }
+  });
 
   Future<Map<String, Object>> _motionDescriptor(
     PhotoItem photo,
@@ -212,7 +211,8 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       if (!valid()) {
         return;
       }
-      if (!AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
+      if (!await AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
+          valid() &&
           !PhotoImageProviders.hasCachedSyncBlobOriginal(hash)) {
         final lan = coupleSpaceStore.activeTransport;
         if (!record.isMotionPhoto ||
@@ -235,7 +235,8 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       if (!valid()) {
         return;
       }
-      if (!AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
+      if (!await AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
+          valid() &&
           CoupleLibraryBridge.independentMotion &&
           record.motionBlobHash.isNotEmpty &&
           space.bandwidthPolicy != SyncBandwidthPolicy.metadataOnly) {
@@ -256,11 +257,12 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       }
       if (meta == null ||
           !valid() ||
-          !libraryStore.attachSyncedMotion(
+          !await libraryStore.attachSyncedMotion(
             record.albumId,
             record.photoId,
             hash,
             meta,
+            authorized: valid,
           )) {
         final leakedMotionPath = (meta?['motionVideoPath'] as String?)?.trim() ?? '';
         if (leakedMotionPath.isNotEmpty && !valid()) {
@@ -351,13 +353,6 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
         message: '未找到可用的共享照片记录',
       );
     }
-    if (localPhoto.hasLocalMotionVideo &&
-        AlbumLibraryStore.hasMotionFile(localPhoto.motionVideoPath)) {
-      return const SyncedMotionRetryResult(
-        status: SyncedMotionRetryStatus.alreadyLocal,
-        message: '本机已包含实况动态视频',
-      );
-    }
     final expectedSyncPath = 'sync://blob/${record.sha256}';
     if (!record.isMotionPhoto || localPhoto.assetPath != expectedSyncPath) {
       return const SyncedMotionRetryResult(
@@ -402,6 +397,14 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
               false);
     }
 
+    if (localPhoto.hasLocalMotionVideo &&
+        await AlbumLibraryStore.hasMotionFile(localPhoto.motionVideoPath) &&
+        valid()) {
+      return const SyncedMotionRetryResult(
+        status: SyncedMotionRetryStatus.alreadyLocal,
+        message: '本机已包含实况动态视频',
+      );
+    }
     if (!valid()) {
       return const SyncedMotionRetryResult(
         status: SyncedMotionRetryStatus.unauthorizedOrUnavailable,
@@ -432,7 +435,7 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
           lan is LanRealtimeTransport && lan.hasConnectedPeer;
 
       // Native motion attachment requires an on-disk original even for a separate video.
-      if (!AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath'])) {
+      if (!await AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) && valid()) {
         if (!hasLivePeer) {
           return const SyncedMotionRetryResult(
             status: SyncedMotionRetryStatus.notConnected,
@@ -465,7 +468,8 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
           message: '共享状态已变更，已取消实况获取',
         );
       }
-      if (!AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
+      if (!await AlbumLibraryStore.hasMotionFile(meta?['motionVideoPath']) &&
+          valid() &&
           CoupleLibraryBridge.independentMotion &&
           record.motionBlobHash.isNotEmpty) {
         if (!hasLivePeer) {
@@ -513,11 +517,12 @@ extension CoupleLibraryBridgeMotion on CoupleLibraryBridge {
       if (meta == null ||
           motionPath.isEmpty ||
           !valid() ||
-          !libraryStore.attachSyncedMotion(
+          !await libraryStore.attachSyncedMotion(
             record.albumId,
             record.photoId,
             hash,
             meta,
+            authorized: valid,
           )) {
         if (motionPath.isNotEmpty && !valid()) {
           unawaited(deleteUnauthorizedMotionFile(

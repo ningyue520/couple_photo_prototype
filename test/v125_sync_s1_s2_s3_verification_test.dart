@@ -940,16 +940,18 @@ void main() {
           title: 'Second',
           initialPhotos: [syncedLive.copyWith(id: 'second_live')],
         );
-        bool attachSecond() => library.attachSyncedMotion(
+        Future<bool> attachSecond() => library.attachSyncedMotion(
           second.albumId, 'second_live', photoHash,
           {'motionVideoPath': expectedPath},
+          authorized: () => true,
         );
-        expect(attachSecond(), isFalse);
+        expect(await attachSecond(), isFalse);
         await motionFile.writeAsBytes([7]);
+        final attaching = attachSecond();
         final cleanup = bridge.deleteUnauthorizedMotionFile(
           expectedPath, albumId: album.albumId, photoId: syncedLive.id,
         );
-        expect(attachSecond(), isTrue);
+        expect(await attaching, isTrue);
         await cleanup;
         expect(await motionFile.readAsBytes(), [7]);
       },

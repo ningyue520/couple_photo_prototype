@@ -526,7 +526,12 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     }
   }
 
+  Future<bool>? _motionAvailability;
+
   void _syncTimeFieldsFromPhoto(PhotoItem photo) {
+    _motionAvailability = photo.hasLocalMotionVideo && photo.assetPath.startsWith('sync://')
+        ? AlbumLibraryStore.hasMotionFile(photo.motionVideoPath)
+        : null;
     final int ms = photo.effectiveTakenAtMs;
     if (ms > 0) {
       _displayedDateTime = DateTime.fromMillisecondsSinceEpoch(ms);
@@ -684,6 +689,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
     PhotoItem photo,
     AdaptivePhotoTheme theme,
     Color blockSurface,
+    bool? hasMotion,
   ) {
     final bool isSyncRef = photo.assetPath.startsWith('sync://');
     final String localOriginalText = isSyncRef
@@ -691,10 +697,10 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
         : photo.isLocalFile
         ? '本机原图可用 · ${_formatFileSize(photo.fileSizeBytes)}'
         : '应用内置样例 · ${_formatFileSize(photo.fileSizeBytes)}';
-    final hasMotion = photo.hasLocalMotionVideo &&
-        (!isSyncRef || AlbumLibraryStore.hasMotionFile(photo.motionVideoPath));
     final String liveStatusText = !photo.isLivePhoto
         ? '静态照片（无实况视频）'
+        : hasMotion == null
+        ? '正在检查实况视频…'
         : hasMotion
         ? '实况照片（本机含动态视频）'
         : '实况照片（动态视频待本地获取）';
@@ -721,7 +727,7 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
             bridge != null &&
             isSyncRef &&
             photo.isLivePhoto &&
-            !hasMotion &&
+            hasMotion == false &&
             record.isMotionPhoto &&
             !record.isTrashed &&
             store.mergeEngine.albumForMedia(record.albumId)?.isSealedSurprise ==
@@ -1200,7 +1206,16 @@ class _ViewerExifDarkroomSheetState extends State<ViewerExifDarkroomSheet> {
             ),
           ),
           const SizedBox(height: 12),
-          _buildSyncAndResidencyCard(photo, theme, blockSurface),
+          if (_motionAvailability == null)
+            _buildSyncAndResidencyCard(photo, theme, blockSurface, photo.hasLocalMotionVideo)
+          else
+            FutureBuilder<bool>(
+              future: _motionAvailability,
+              builder: (_, snapshot) => _buildSyncAndResidencyCard(
+                photo, theme, blockSurface,
+                snapshot.connectionState == ConnectionState.done ? snapshot.data : null,
+              ),
+            ),
           const SizedBox(height: 12),
 
           // 3. 5 枚主色色票圆点（点击联动相似色调搜图）

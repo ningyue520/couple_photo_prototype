@@ -3106,18 +3106,41 @@ class AlbumLibraryStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  static bool hasMotionFile(Object? path) {
+  // Serialize file verification and publication with orphan removal.
+  Future<void> _motionFileTail = Future<void>.value();
+
+  Future<T> withMotionFileAccess<T>(Future<T> Function() action) {
+    final result = _motionFileTail.then((_) => action());
+    _motionFileTail = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  static Future<bool> hasMotionFile(Object? path) async {
     if (path is! String || path.trim().isEmpty) return false;
     try {
-      final stat = FileStat.statSync(path);
+      final stat = await FileStat.stat(path);
       return stat.type == FileSystemEntityType.file && stat.size > 0;
     } on FileSystemException {
       return false;
     }
   }
 
-  bool attachSyncedMotion(String albumId, String id, String hash, Map<Object?,Object?> meta) {
-    if (_disposed || _storageFrozen) return false;
+  Future<bool> attachSyncedMotion(
+    String albumId,
+    String id,
+    String hash,
+    Map<Object?, Object?> meta, {
+    required bool Function() authorized,
+  }) => withMotionFileAccess(() async {
+    final path = meta['motionVideoPath'];
+    if (path is! String ||
+        !path.endsWith('/motion/$hash.motion.mp4') ||
+        !await hasMotionFile(path) ||
+        _disposed ||
+        _storageFrozen ||
+        !authorized()) {
+      return false;
+    }
     final i = _albums.indexWhere((a) => a.albumId == albumId);
     if (i < 0) return false;
     final album = _albums[i];
@@ -3125,12 +3148,6 @@ class AlbumLibraryStore extends ChangeNotifier {
         p.sha256 == hash && p.assetPath == 'sync://blob/$hash');
     if (j < 0) return false;
     final photos = [...album.photos];
-    final path = meta['motionVideoPath'];
-    if (path is! String ||
-        !path.endsWith('/motion/$hash.motion.mp4') ||
-        !hasMotionFile(path)) {
-      return false;
-    }
     photos[j] = photos[j].copyWith(mediaType:'motion_photo',motionVideoPath:path,
       motionDurationMs:meta['motionDurationMs'] as int?, hasMotionAudio:meta['hasMotionAudio'] as bool?,
       motionWidth:meta['motionWidth'] as int?,motionHeight:meta['motionHeight'] as int?,
@@ -3140,7 +3157,7 @@ class AlbumLibraryStore extends ChangeNotifier {
     _scheduleWrite();
     notifyListeners();
     return true;
-  }
+  });
 
   /// 为缺少或非规范 `sha256` 的本地照片静默回写补算出的 64-hex 摘要（不触发外发回调，防循环）。
   bool backfillPhotoSha256({
