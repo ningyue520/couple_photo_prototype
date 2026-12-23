@@ -126,3 +126,5 @@
 
 - Stage 4/5 candidate review: a caught tile can also be on the settling row. Returning an early tile wrapper bypasses the row transform. Keep reflow origins independently until completion, compose both transforms, and reject obsolete row indices after edits. Check the untouched flying neighbors during a rebuild as well as the current contact.
 - A zoom route can encounter the same photo ID in different albums. Reuse its initial thumbnail only for matching media (path, digest and animation mode). A local original and a registered disk thumbnail at the same width have distinct cache keys. Carry the photo digest at both Motion Moments entry points.
+
+- V12.5 frame study dc8a137: correlate observed column changes with engine frame IDs and inspect both neighbors. One offscreen medium-filter draw per idle frame left ES 3.1 crossing misses unchanged and increased ES 2.0 whole-pinch misses. Do not infer a hardware win from a faster first crossing. Reproducible study in V12.5/WithYou-V12.5-Frame34-dc8a137-Evidence.
