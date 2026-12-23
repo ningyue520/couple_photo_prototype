@@ -189,9 +189,10 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
           box.size.isEmpty) {
         continue;
       }
+      final transform = box.getTransformTo(null);
       final rect = Rect.fromPoints(
-        box.localToGlobal(Offset.zero),
-        box.localToGlobal(box.size.bottomRight(Offset.zero)),
+        MatrixUtils.transformPoint(transform, Offset.zero),
+        MatrixUtils.transformPoint(transform, box.size.bottomRight(Offset.zero)),
       );
       if (!rect.overlaps(bounds) || !rect.isFinite) continue;
       final nearest = Offset(
@@ -3592,16 +3593,16 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
                 progressListenable,
               ]);
             }
-            final List<String> orderedGridIds = displayPhotos
-                .map((p) => p.id)
-                .toList(growable: false);
+            final canDragSelect = _isSelecting &&
+                _layoutMode == AlbumLayoutMode.grid &&
+                !_isReordering &&
+                displayPhotos.isNotEmpty;
             return GridDragSelectRegion(
               controller: _dragSelectController,
-              enabled: _isSelecting &&
-                  _layoutMode == AlbumLayoutMode.grid &&
-                  !_isReordering &&
-                  displayPhotos.isNotEmpty,
-              orderedItemKeys: orderedGridIds,
+              enabled: canDragSelect,
+              orderedItemKeys: canDragSelect
+                  ? displayPhotos.map((p) => p.id).toList(growable: false)
+                  : const <String>[],
               scrollController: _scrollController,
               isSelected: (photoId) => _selectedPhotoIds.contains(photoId),
               onApplySelection: (photoId, targetSelected) {
