@@ -151,3 +151,7 @@
 - QA 5242 (ARM64 split from 3242) in Desktop/12.0 matches the QA 5241 signing certificate. SHA-256 c2a46599a9f9ef46dfe2b5a028626d8d7d24f4c010d3cf04b42df8482390c209. Run timed triage checks separately from R8 when diagnosing slowdowns.
 - QA 5242's 110 ms spring solved the vertical handoff but felt jerky. Check individual offsets as well as settle time. The full-width home pagers must opt out of PageView's outer snap when using the custom simulation. Keep the timeline selection lock in its physics chain.
 - QA 5243 in Desktop/12.0 matches the 5242 signing certificate. SHA-256 7b7632f2a33b91f8457952af141d5bd6170cf2db6d9289130fc9f065224a2fed. Test selection toggles on an already mounted timeline. Flutter can reuse the old physics when only a lock flag changes.
+
+- QA 5244 continues Google's f382c4f home branch. Inactive retained timeline regions must never end the foreground drag-selection session. Test a swipe followed by tapping the original tab because the old widget snapshot can predate a local notifier commit.
+- Measure both the first moves and the settle interval. A persistent page cache increased settle builds. A single idle viewport pass plus bounded retention kept adjacent content available. Reuse the same composite-key callback across local filter updates so the row delegate can skip rebuilding unchanged photos.
+- QA 5244 (ARM64, base 3244) matches the QA 5243 signer. SHA-256 a078d0ce6d52d1c23dc20445376b895b3c5187b3af5791d9d6adc17272a5d8d7. The source branch is perf/v125-home-5244. Keep the original Google workspace and probe files intact.

@@ -68,6 +68,7 @@ import 'home/home_floating_dock.dart';
 import 'home/home_header_bar.dart';
 import 'home/home_memories_capsule.dart';
 import 'home/home_moments_tab.dart';
+import '../widgets/bounded_page_keep_alive.dart';
 import 'home/home_paging_physics.dart';
 import 'home/home_timeline_view.dart';
 import 'home/home_types.dart';

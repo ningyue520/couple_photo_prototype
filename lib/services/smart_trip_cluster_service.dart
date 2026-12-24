@@ -200,14 +200,13 @@ class SmartTripClusterService {
     return List<SmartAlbumSuggestion>.unmodifiable(suggestions);
   }
 
-  static ({
-    int storeId,
+  static final _recentSuggestionsCache = Expando<({
     int libraryRevision,
-    String dismissedKey,
-    String hiddenKey,
+    Set<String> dismissed,
+    Set<String> hidden,
     String dateKey,
     List<SmartAlbumSuggestion> result,
-  })? _recentSuggestionsCache;
+  })>();
 
   static List<SmartAlbumSuggestion> recentSuggestions(
     AlbumLibraryStore store, {
@@ -216,20 +215,12 @@ class SmartTripClusterService {
     final now = DateTime.now();
     final dateKey = '${now.year}-${now.month}-${now.day}';
     final dismissed = store.dismissedSmartClusterIds;
-    final dismissedKey = dismissed.isEmpty
-        ? ''
-        : ((dismissed.toList()..sort()).join('\u0001'));
-    final hiddenKey = hiddenPhotoIds.isEmpty
-        ? ''
-        : ((hiddenPhotoIds.toList()..sort()).join('\u0001'));
-    final storeId = identityHashCode(store);
     final rev = store.libraryRevision;
-    final cached = _recentSuggestionsCache;
+    final cached = _recentSuggestionsCache[store];
     if (cached != null &&
-        cached.storeId == storeId &&
         cached.libraryRevision == rev &&
-        cached.dismissedKey == dismissedKey &&
-        cached.hiddenKey == hiddenKey &&
+        setEquals(cached.dismissed, dismissed) &&
+        setEquals(cached.hidden, hiddenPhotoIds) &&
         cached.dateKey == dateKey) {
       return cached.result;
     }
@@ -241,11 +232,10 @@ class SmartTripClusterService {
         now: now,
       ).take(3),
     );
-    _recentSuggestionsCache = (
-      storeId: storeId,
+    _recentSuggestionsCache[store] = (
       libraryRevision: rev,
-      dismissedKey: dismissedKey,
-      hiddenKey: hiddenKey,
+      dismissed: Set<String>.of(dismissed),
+      hidden: Set<String>.of(hiddenPhotoIds),
       dateKey: dateKey,
       result: computed,
     );

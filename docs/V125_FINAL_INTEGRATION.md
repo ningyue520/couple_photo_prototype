@@ -70,3 +70,37 @@ first 16 ms. The updated app probe with 16 consecutive 20 dp drag steps
 and a stationary release at DPR 3 measured 2.86%, 7.74%, 11.39%, 13.80%,
 14.98%, 14.91%, 13.61%, 11.08%, 7.30% and 2.32% of release travel.
 The physics tests also sample at 8 ms intervals and check both outer edges.
+
+## QA 5244 home swipe follow-up
+
+Start from f382c4f. Compare home and timeline first-drag rebuild counts with
+the same 10/100/1000/5000-photo probe. Warm only immediate neighbors while
+idle, preserve scroll ownership and tap-back after a swipe. Check reverse
+swipes, selection, data changes and page eviction. Keep QA 5243 physics.
+Run analyzer, Flutter regressions and Android QA verification.
+
+### Widget measurements
+
+Google's unmodified home swipe rebuild audit counted all calls to
+debugOnRebuildDirtyWidget in each sampled interval, including first builds.
+The fixtures contained 10, 100, 1000 and 5000 photos. The table uses 5000.
+The probe waits 450 ms on the album tab and 400 ms on the timeline before
+the first drag. A cold swipe before the 200 ms idle window can still build
+the neighbor on demand. Counts exclude the idle warmup itself.
+
+| Sample | 5243 f16bb1c | Google f382c4f | 5244 |
+| --- | ---: | ---: | ---: |
+| Album first three moves | 246 | 242 | 167 |
+| Album release and settle | 829 | 80 | 80 |
+| Album return to All | 1186 | 519 | 192 |
+| Timeline first three moves | 3104 | 877 | 0 |
+| Timeline midpoint | 11858 | 296 | 240 |
+| Timeline reverse and forward | 23704 | 228 | 228 |
+| Timeline release and settle | 440 | 2070 | 301 |
+
+The day-list probe found 18 onstage cards in both builds.
+Total card builds while opening the timeline fell from 414 to 84.
+These are widget counts, not frame durations. The x64 debug emulator
+exercised a four-photo album, category return by tap, filter reversal,
+three-photo drag selection and cold reopen. ARM64 hardware frame pacing
+and upgrade remain device checks.

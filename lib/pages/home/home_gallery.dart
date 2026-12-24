@@ -9,6 +9,7 @@ extension _HomeGallery on _HomeShellPageState {
     required double safeBottom,
     required bool isActive,
   }) {
+    final keyForEntry = _compositeKey;
     final bool needsInteractionScope =
         isActive &&
         (_timelineFilter == TimelineFilter.hearts ||
@@ -54,7 +55,7 @@ extension _HomeGallery on _HomeShellPageState {
                 },
                 hiddenSourcePhotoId: _hiddenSourcePhotoId,
                 safeBottom: safeBottom,
-                compositeKeyFor: _compositeKey,
+                compositeKeyFor: keyForEntry,
                 onScrollMetricsChanged: _handleScrollDelta,
                 onGridColumnsChanged: (cols) {
                   if (_gridColumnsNotifier.value != cols) {

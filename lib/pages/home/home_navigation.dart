@@ -975,8 +975,10 @@ extension _HomeNavigation on _HomeShellPageState {
           _isTimelineSelecting = false;
           _selectedCompositeKeys.clear();
           _timelineFilter = TimelineFilter.all;
+          _timelineFilterNotifier.value = _timelineFilter;
           _selectedCategory = '全部';
         });
+        _selectedCategoryNotifier.value = _selectedCategory;
         _categoryPageValue.value = 0.0;
       },
     );

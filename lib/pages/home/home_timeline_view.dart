@@ -17,6 +17,7 @@ import '../../theme/theme_typography.dart';
 import '../../utils/image_providers.dart';
 import '../../utils/timeline_virtual_index.dart';
 import '../../widgets/app_responsive_stage.dart';
+import '../../widgets/bounded_page_keep_alive.dart';
 import '../../widgets/detent_pinch_zoom_stage.dart';
 import '../../widgets/gallery_modal_sheet.dart';
 import '../../widgets/gallery_photo_card.dart';
@@ -256,6 +257,10 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
   final GridDragSelectController _dragSelectController =
       GridDragSelectController();
 
+  // A disabled, retained region may end its controller session on rebuild.
+  // Never let that cancel the visible page's drag selection.
+  final _inactiveSelection = GridDragSelectController();
+
   String? _pendingDayMonthKey;
   int? _pendingMonthYear;
 
@@ -468,6 +473,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     _dayScrollControllers.clear();
     _monthScrollCtrl.dispose();
     _pinchController.dispose();
+    _inactiveSelection.dispose();
     _dragSelectController.dispose();
     super.dispose();
   }
@@ -1527,10 +1533,9 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                         }
                         return false;
                       },
-                      child: PageView.builder(
-                        key: const Key('timeline_filter_page_view'),
+                      child: HomePageWindow(
+                        pagerKey: const Key('timeline_filter_page_view'),
                         controller: _filterPageCtrl,
-                        pageSnapping: false,
                         physics: HomePagingPhysics(parent: lockedPagerPhysics),
                         onPageChanged: _handlePageChanged,
                         itemCount: TimelineFilter.values.length,
@@ -1981,7 +1986,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
             _buildEmptyStateSliver(theme, pageFilter, safeBottom)
           else ...<Widget>[
             SliverList(
-              delegate: SliverChildBuilderDelegate(
+              delegate: _TimelineRowsDelegate(
                 (context, rowIndex) {
                   final row = flatRows[rowIndex];
                   final group = groups[row.groupIndex];
@@ -2089,8 +2094,17 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                   );
                 },
                 childCount: flatRows.length,
-                addAutomaticKeepAlives: false,
-                addRepaintBoundaries: true,
+                // External keys migrate between pages and selection is mutable.
+                // Ordinary filter changes only affect the surrounding controls.
+                inputs: widget.isSelecting || widget.keyForPhotoId != null
+                    ? null
+                    : (
+                        memo, theme, widget.interactionStore,
+                        widget.hiddenSourcePhotoId, widget.compositeKeyFor,
+                        gridColumns, itemH, gridSpacing, gridHPad, sectionHPad,
+                        safeLeft, safeRight, contentWidth, dpr,
+                        isCoarseDetent, isDenseDetent,
+                      ),
               ),
             ),
             SliverToBoxAdapter(child: SizedBox(height: bottomClearance)),
@@ -2103,8 +2117,10 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     return Stack(
       children: <Widget>[
         GridDragSelectRegion(
-          controller: _dragSelectController,
-          enabled: isSelecting && pageFilter == widget.timelineFilter,
+          controller: pageFilter == widget.timelineFilter
+              ? _dragSelectController
+              : _inactiveSelection,
+          enabled: isSelecting,
           scrollController: scrollCtrl,
           orderedItemKeys: memo.orderedKeys,
           isSelected: (key) => selectedCompositeKeys.contains(key),
@@ -2134,6 +2150,20 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
       ],
     );
   }
+}
+
+class _TimelineRowsDelegate extends SliverChildBuilderDelegate {
+  _TimelineRowsDelegate(
+    super.builder, {
+    required super.childCount,
+    required this.inputs,
+  }) : super(addAutomaticKeepAlives: false);
+
+  final Record? inputs;
+
+  @override
+  bool shouldRebuild(covariant _TimelineRowsDelegate oldDelegate) =>
+      inputs == null || inputs != oldDelegate.inputs;
 }
 
 class _TimelineFlatRow {

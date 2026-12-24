@@ -264,6 +264,14 @@ void main() {
       findsNothing,
     );
 
+    // Swiping commits locally. Tapping the original tab must still navigate.
+    await tester.tap(find.text('\u5168\u90e8').first);
+    await pumpFrames(tester, 500);
+    expect(controller.page, closeTo(0, 0.001));
+    await tester.drag(find.byType(PageView), const Offset(-320, 0));
+    await pumpFrames(tester, 500);
+    expect(controller.page, closeTo(1, 0.001));
+
     // 3. 继续向左滑动切到「日常」，展示周末咖啡馆
     await tester.drag(find.byType(PageView), const Offset(-320, 0));
     await pumpFrames(tester, 700);

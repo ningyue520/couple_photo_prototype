@@ -1,9 +1,60 @@
 import 'package:couple_photo_prototype/pages/home/home_paging_physics.dart';
+import 'package:couple_photo_prototype/widgets/bounded_page_keep_alive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
   const physics = HomePagingPhysics();
+
+  testWidgets(
+    'warm neighbors once, reuse during drags and evict distant pages',
+    (tester) async {
+      final controller = PageController(initialPage: 1);
+      addTearDown(controller.dispose);
+      final built = <int>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HomePageWindow(
+            controller: controller,
+            physics: physics,
+            itemCount: 8,
+            itemBuilder: (_, index) {
+              built.add(index);
+              return SizedBox.expand(key: ValueKey<int>(index));
+            },
+            onPageChanged: (_) {},
+          ),
+        ),
+      );
+      expect(built, [1]);
+      Future<void> idle() async {
+        await tester.pump(const Duration(milliseconds: 220));
+        await tester.pump();
+        await tester.pump();
+      }
+
+      await idle();
+      expect(built, unorderedEquals([0, 1, 2]));
+      final gesture = await tester.startGesture(const Offset(500, 230));
+      await gesture.moveBy(const Offset(-50, 0));
+      await gesture.moveBy(const Offset(-110, 0));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(built, hasLength(3));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      controller.jumpToPage(5);
+      await tester.pump();
+      await idle();
+      for (var index = 0; index < 8; index++) {
+        final page = find.byKey(ValueKey<int>(index), skipOffstage: false);
+        expect(page, (index - 5).abs() <= 1 ? findsOneWidget : findsNothing);
+      }
+      expect(controller.page, 5);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   FixedScrollMetrics position(double pixels) => FixedScrollMetrics(
     minScrollExtent: 0,
     maxScrollExtent: 780,

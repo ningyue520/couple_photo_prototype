@@ -86,9 +86,17 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
     final tabsChanged = !listEquals(oldWidget.tabs, widget.tabs);
     final categoryChanged =
         oldWidget.selectedCategory != widget.selectedCategory;
-    if (!tabsChanged && !categoryChanged) return;
-
+    // A swipe updates the notifier without rebuilding this widget. The old
+    // widget may still name the tab the user now wants to return to.
     final expectedIdx = widget.tabs.indexOf(widget.selectedCategory);
+    if (!tabsChanged && !categoryChanged) {
+      if (_isUserDragging ||
+          !_pageCtrl.hasClients ||
+          !_pageCtrl.position.haveDimensions ||
+          _pageCtrl.page?.round() == expectedIdx) {
+        return;
+      }
+    }
     if (expectedIdx < 0) return;
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -219,9 +227,8 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
               }
               return false;
             },
-            child: PageView.builder(
+            child: HomePageWindow(
               controller: _pageCtrl,
-              pageSnapping: false,
               physics: const HomePagingPhysics(),
               itemCount: widget.tabs.length,
               onPageChanged: (idx) {
