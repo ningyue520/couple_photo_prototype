@@ -148,7 +148,6 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = AppMotion.reduceMotionOf(context);
     return Column(
       key: const ValueKey<String>('home_albums_tab'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -215,6 +214,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
             },
             child: PageView.builder(
               controller: _pageCtrl,
+              pageSnapping: false,
               physics: const HomePagingPhysics(),
               itemCount: widget.tabs.length,
               onPageChanged: (idx) {
@@ -233,38 +233,13 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
                   widget.onPageCategoryChanged(cat);
                 }
               },
-            itemBuilder: (context, index) {
-              final category = widget.tabs[index];
-              final pageChild = RepaintBoundary(
-                key: ValueKey<String>('cat_page_$category'),
-                child: widget.pageBuilder(context, category),
-              );
-
-              return AnimatedBuilder(
-                animation: _pageCtrl,
-                builder: (context, child) {
-                  final double current = (!reduceMotion &&
-                          _pageCtrl.hasClients &&
-                          _pageCtrl.position.haveDimensions)
-                      ? (_pageCtrl.page ?? widget.categoryPageValue.value)
-                      : widget.categoryPageValue.value;
-                  final double delta = reduceMotion ? 0.0 : (index - current);
-                  final double absDelta = delta.abs().clamp(0.0, 1.0);
-                  final double scale = reduceMotion ? 1.0 : (1.0 - absDelta * 0.038);
-                  final double parallaxX = reduceMotion ? 0.0 : (-delta * 18.0);
-
-                  return Transform.translate(
-                    offset: Offset(parallaxX, 0),
-                    child: Transform.scale(
-                      scale: scale,
-                      alignment: Alignment.center,
-                      child: child,
-                    ),
-                  );
-                },
-                child: pageChild,
-              );
-            },
+              itemBuilder: (context, index) {
+                final category = widget.tabs[index];
+                return RepaintBoundary(
+                  key: ValueKey<String>('cat_page_$category'),
+                  child: widget.pageBuilder(context, category),
+                );
+              },
             ),
           ),
         ),

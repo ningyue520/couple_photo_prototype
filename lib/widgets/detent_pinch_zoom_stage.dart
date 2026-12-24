@@ -74,6 +74,14 @@ class LockablePageScrollPhysics extends PageScrollPhysics {
       lockedListenable.value ||
       (secondaryLockedListenable?.value ?? false);
 
+  // Scrollable otherwise retains the previous selection state across rebuilds.
+  @override
+  bool shouldUpdate(covariant LockablePageScrollPhysics old) =>
+      staticLocked != old.staticLocked ||
+      lockedListenable != old.lockedListenable ||
+      secondaryLockedListenable != old.secondaryLockedListenable ||
+      super.shouldUpdate(old);
+
   @override
   LockablePageScrollPhysics applyTo(ScrollPhysics? ancestor) {
     return LockablePageScrollPhysics(

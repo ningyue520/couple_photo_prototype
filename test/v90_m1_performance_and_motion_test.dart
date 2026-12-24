@@ -642,6 +642,20 @@ void main() {
       await tester.pumpAndSettle();
       expect(cols, 4);
 
+      final timeline = find.byType(HomeTimelineView);
+      tester.widget<HomeTimelineView>(timeline).onToggleSelecting();
+      await tester.pumpAndSettle();
+      await tester.fling(pager, const Offset(-320, 0), 1200);
+      await tester.pumpAndSettle();
+      expect(filter, TimelineFilter.coupleTogether);
+      expect(tester.widget<PageView>(pager).controller!.page, 1);
+
+      tester.widget<HomeTimelineView>(timeline).onToggleSelecting();
+      await tester.pumpAndSettle();
+      await tester.fling(pager, const Offset(320, 0), 1200);
+      await tester.pumpAndSettle();
+      expect(filter, TimelineFilter.all);
+
       expect(tester.takeException(), isNull);
     });
   });

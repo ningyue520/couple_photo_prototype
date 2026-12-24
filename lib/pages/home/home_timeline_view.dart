@@ -1446,7 +1446,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                     secondaryLockedListenable:
                         _dragSelectController.isDraggingListenable,
                     staticLocked: isSelecting,
-                    parent: const HomePagingPhysics(),
+                    parent: const BouncingScrollPhysics(),
                   );
 
               return KeepAliveTabStage<TimelineZoomLevel>(
@@ -1464,7 +1464,8 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                     TimelineZoomLevel.day => PageView.builder(
                       key: const Key('timeline_filter_page_view'),
                       controller: _filterPageCtrl,
-                      physics: lockedPagerPhysics,
+                      pageSnapping: false,
+                      physics: HomePagingPhysics(parent: lockedPagerPhysics),
                       onPageChanged: _handlePageChanged,
                       itemCount: TimelineFilter.values.length,
                       itemBuilder: (context, pageIndex) {

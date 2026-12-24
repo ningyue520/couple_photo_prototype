@@ -54,3 +54,19 @@ isScrollingNotifier every 16 ms after a zero-velocity release. A 220 dp
 drag settled in 768 ms with the old physics and 176 ms with the new one.
 A 320 dp drag went from 688 ms to 160 ms. These are simulated frame times.
 The app regression checks list movement during the next contact.
+
+## QA 5243 home swipe continuity
+
+Measure the first ten 16 ms steps after a 320 dp drag on a 390 dp page.
+Limit each step to 17% of the remaining travel at release, with no reversal.
+Keep the 160 ms vertical handoff and the 180 ms timeline flick test. Keep
+page selection, pinch and selection locks, edge bounce and tap navigation.
+Remove per-frame album page scaling so the page tracks the finger directly.
+Test both directions, short drags, fast releases and bounds, then run the
+suite and signed QA checks. Simulated motion cannot prove GPU frame rates.
+
+The previous category snap consumed 23.26% of remaining travel in the
+first 16 ms. The updated app probe with 16 consecutive 20 dp drag steps
+and a stationary release at DPR 3 measured 2.86%, 7.74%, 11.39%, 13.80%,
+14.98%, 14.91%, 13.61%, 11.08%, 7.30% and 2.32% of release travel.
+The physics tests also sample at 8 ms intervals and check both outer edges.

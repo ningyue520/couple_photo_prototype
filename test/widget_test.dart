@@ -234,7 +234,15 @@ void main() {
     // 2. 向左滑动 PageView 切到「旅行」，只展示海边那天
     await tester.drag(find.byType(PageView), const Offset(-320, 0));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 160));
+    final controller = tester.widget<PageView>(find.byType(PageView)).controller!;
+    var previous = controller.offset;
+    final remaining = controller.position.viewportDimension - previous;
+    for (var frame = 0; frame < 10; frame++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      final step = controller.offset - previous;
+      expect(step / remaining, inInclusiveRange(0.0, 0.17));
+      previous = controller.offset;
+    }
     final travelPage = find.byKey(const PageStorageKey<String>('cat_scroll_旅行'));
     expect(travelPage, findsOneWidget);
     final list = tester.widget<CustomScrollView>(travelPage).controller!;
