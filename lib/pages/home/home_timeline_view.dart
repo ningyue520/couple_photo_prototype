@@ -27,6 +27,7 @@ import '../../widgets/optical_surface_card.dart';
 import '../../widgets/spring_pressable.dart';
 import '../../widgets/timeline_fast_scrubber.dart';
 import '../../widgets/timeline_year_month_views.dart';
+import 'home_paging_physics.dart';
 import 'home_types.dart';
 
 /// 首页「全部时光」连续 5 档光学变焦环档位序列：`2列 ↔ 3列 ↔ 4列 ↔ 月 ↔ 年`。
@@ -1445,7 +1446,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                     secondaryLockedListenable:
                         _dragSelectController.isDraggingListenable,
                     staticLocked: isSelecting,
-                    parent: const BouncingScrollPhysics(),
+                    parent: const HomePagingPhysics(),
                   );
 
               return KeepAliveTabStage<TimelineZoomLevel>(

@@ -215,7 +215,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
             },
             child: PageView.builder(
               controller: _pageCtrl,
-              physics: const BouncingScrollPhysics(),
+              physics: const HomePagingPhysics(),
               itemCount: widget.tabs.length,
               onPageChanged: (idx) {
                 if (idx < 0 || idx >= widget.tabs.length) return;

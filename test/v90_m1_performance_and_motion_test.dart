@@ -617,7 +617,10 @@ void main() {
       expect(filter, TimelineFilter.all);
 
       // 左滑切换至下一栏目「双人合照」
-      await tester.fling(pager, const Offset(-320, 0), 1200);
+      await tester.fling(pager, const Offset(-110, 0), 900);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 180));
+      expect(tester.widget<PageView>(pager).controller!.page, closeTo(1, 0.001));
       await tester.pumpAndSettle();
       expect(filter, TimelineFilter.coupleTogether);
 

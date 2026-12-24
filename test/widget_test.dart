@@ -202,8 +202,8 @@ void main() {
   });
 
   testWidgets('左右滑动切换分类栏目、主题氛围切换、情侣档案与全局搜索闭环', (tester) async {
-    tester.view.physicalSize = const Size(390, 844);
-    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
@@ -233,9 +233,19 @@ void main() {
 
     // 2. 向左滑动 PageView 切到「旅行」，只展示海边那天
     await tester.drag(find.byType(PageView), const Offset(-320, 0));
-    await pumpFrames(tester, 700);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
     final travelPage = find.byKey(const PageStorageKey<String>('cat_scroll_旅行'));
     expect(travelPage, findsOneWidget);
+    final list = tester.widget<CustomScrollView>(travelPage).controller!;
+    final vertical = await tester.startGesture(const Offset(190, 500));
+    await vertical.moveBy(const Offset(0, -32));
+    await tester.pump(const Duration(milliseconds: 16));
+    await vertical.moveBy(const Offset(0, -60));
+    await tester.pump();
+    expect(list.offset, greaterThan(0));
+    await vertical.up();
+    await pumpFrames(tester, 700);
     expect(tester.getTopLeft(travelPage).dx.abs(), lessThan(5.0));
     expect(
       find.descendant(of: travelPage, matching: find.text('海边那天')),

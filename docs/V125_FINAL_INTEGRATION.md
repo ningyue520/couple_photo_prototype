@@ -40,3 +40,17 @@ with a maximum correction of 0.05 stops per gesture. Keep the timeline
 mapping unchanged. Protect the snap from a boundary effect for 42 ms.
 Check widget and native regressions,
 then verify the signed ARM64 QA upgrade from 5240. Motor feel needs device QA.
+
+## Home paging after QA 5241
+
+After a 320 dp category drag on a 390 dp phone, the first vertical drag
+at 160 ms must move the destination list. Keep short intentional flicks,
+long drags, tab taps and selection locks. Limit the change to horizontal
+home paging. Keep touch protection during motion and avoid overshoot.
+Run widget regressions before and after, analyze and check feel on hardware.
+
+In a two-page Flutter widget probe at 390 × 844 dp, DPR 3, sample
+isScrollingNotifier every 16 ms after a zero-velocity release. A 220 dp
+drag settled in 768 ms with the old physics and 176 ms with the new one.
+A 320 dp drag went from 688 ms to 160 ms. These are simulated frame times.
+The app regression checks list movement during the next contact.
