@@ -2,11 +2,20 @@ import 'package:material_ui/material_ui.dart';
 
 /// Full-width home pages use this in place of PageView's spring snap.
 class HomePagingPhysics extends PageScrollPhysics {
-  const HomePagingPhysics({super.parent = const BouncingScrollPhysics()});
+  const HomePagingPhysics({
+    this.albumGlide = false,
+    super.parent = const BouncingScrollPhysics(),
+  });
+
+  final bool albumGlide;
+
+  @override
+  bool shouldUpdate(covariant HomePagingPhysics old) =>
+      albumGlide != old.albumGlide || super.shouldUpdate(old);
 
   @override
   HomePagingPhysics applyTo(ScrollPhysics? ancestor) =>
-      HomePagingPhysics(parent: buildParent(ancestor));
+      HomePagingPhysics(albumGlide: albumGlide, parent: buildParent(ancestor));
 
   @override
   Simulation? createBallisticSimulation(
@@ -32,7 +41,16 @@ class HomePagingPhysics extends PageScrollPhysics {
     );
     final distance = target - start;
     if (distance == 0) return null;
-    final duration = 0.15 + 0.03 * distance.abs() / width;
+    final remaining = distance.abs() / width;
+    // A nearly complete drag should hand off to vertical scrolling promptly.
+    // Give longer flights a gradual finish without changing the destination.
+    final duration = albumGlide
+        ? 0.16 +
+              0.18 *
+                  Curves.easeOutCubic.transform(
+                    ((remaining - 0.24) / 0.60).clamp(0.0, 1.0),
+                  )
+        : 0.15 + 0.03 * remaining;
     return _PageSettle(start, distance, duration, velocity);
   }
 }

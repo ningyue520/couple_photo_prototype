@@ -100,6 +100,41 @@ void main() {
     }
   });
 
+  test('album glide preserves momentum and settles without overshoot', () {
+    const album = HomePagingPhysics(albumGlide: true);
+    for (final (start, velocity, target) in [
+      (220.0, 0.0, 390.0),
+      (100.0, 900.0, 390.0),
+      (680.0, -900.0, 390.0),
+      (215.0, -1800.0, 0.0),
+    ]) {
+      final motion = album.createBallisticSimulation(
+        position(start),
+        velocity,
+      )!;
+      expect(motion.dx(0), closeTo(velocity, 0.001));
+      expect(motion.isDone(0.18), isFalse);
+      var previous = start;
+      for (var ms = 8; ms <= 360; ms += 8) {
+        final current = motion.x(ms / 1000);
+        expect(
+          (current - previous) * (target - start),
+          greaterThanOrEqualTo(0),
+        );
+        expect(
+          (target - current).abs(),
+          lessThanOrEqualTo((target - previous).abs()),
+        );
+        previous = current;
+      }
+      expect(motion.isDone(0.36), isTrue);
+      expect(motion.x(0.36), target);
+      expect(motion.dx(0.36), 0);
+    }
+    final near = album.createBallisticSimulation(position(320), 0)!;
+    expect(near.isDone(0.16), isTrue);
+  });
+
   test('outer edges bounce back without changing pages', () {
     for (final (start, target) in [(-24.0, 0.0), (804.0, 780.0)]) {
       final bounce = physics.createBallisticSimulation(position(start), 0)!;

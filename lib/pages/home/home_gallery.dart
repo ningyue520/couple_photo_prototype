@@ -245,6 +245,7 @@ extension _HomeGallery on _HomeShellPageState {
 
   Widget _buildCategoryGalleryPage(
     BuildContext context, {
+    required ValueListenable<String> settledCategory,
     required String category,
     required AdaptivePhotoTheme theme,
     required Offset tilt,
@@ -379,7 +380,7 @@ extension _HomeGallery on _HomeShellPageState {
       availableCategories: store.categories,
       isPageActive:
           _activeTab == HomeTab.albums && category == _selectedCategory,
-      activeCategoryListenable: _selectedCategoryNotifier,
+      activeCategoryListenable: settledCategory,
       theme: theme,
       themeId: _effectiveThemeId(store),
       ambientTintEnabled: store.ambientTintEnabled,

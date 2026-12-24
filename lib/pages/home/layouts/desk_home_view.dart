@@ -228,7 +228,11 @@ class DeskHomeCategoryPage extends StatefulWidget {
 }
 
 class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
-  final ScrollController _scrollController = ScrollController();
+  final ScrollController _scrollController = ScrollController(
+    keepScrollOffset: false,
+  );
+  final _overview = GlobalKey<_DeskSubcategoryOverviewCardState>();
+  late bool _wasActive;
   final ValueNotifier<String?> _focusedAlbumId = ValueNotifier<String?>(null);
   final ValueNotifier<int> _deckGlintEpoch = ValueNotifier<int>(0);
   final ValueNotifier<bool> _mainFrameInView = ValueNotifier<bool>(true);
@@ -247,6 +251,8 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
       _focusedAlbumId,
       _deckGlintEpoch,
     ]);
+    _wasActive = _active;
+    widget.activeCategoryListenable?.addListener(_onCategorySettled);
     _syncFocusedAlbum(previousRecentId: null);
     widget.scrollToTopSignal?.addListener(_onScrollToTopRequested);
   }
@@ -258,11 +264,18 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
       oldWidget.scrollToTopSignal?.removeListener(_onScrollToTopRequested);
       widget.scrollToTopSignal?.addListener(_onScrollToTopRequested);
     }
+    if (oldWidget.activeCategoryListenable != widget.activeCategoryListenable ||
+        oldWidget.category != widget.category) {
+      oldWidget.activeCategoryListenable?.removeListener(_onCategorySettled);
+      widget.activeCategoryListenable?.addListener(_onCategorySettled);
+      _wasActive = _active;
+    }
     _syncFocusedAlbum(previousRecentId: oldWidget.recentlyAddedAlbumId);
   }
 
   @override
   void dispose() {
+    widget.activeCategoryListenable?.removeListener(_onCategorySettled);
     widget.scrollToTopSignal?.removeListener(_onScrollToTopRequested);
     _scrollController.dispose();
     _focusedAlbumId.dispose();
@@ -271,11 +284,29 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     super.dispose();
   }
 
+  bool get _active => widget.activeCategoryListenable != null
+      ? widget.activeCategoryListenable!.value == widget.category
+      : widget.isPageActive;
+
+  void _onCategorySettled() {
+    final departed = _wasActive && !_active;
+    _wasActive = _active;
+    if (!departed) return;
+    // A drag that reverses before settling must keep its reading position.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _active) return;
+      if (_scrollController.hasClients && _scrollController.offset != 0) {
+        _scrollController.jumpTo(0);
+      }
+      _overview.currentState?.resetPreview();
+      if (widget.filteredAlbums.isNotEmpty) {
+        _setFocusedAlbumId(widget.filteredAlbums.first.albumId);
+      }
+    });
+  }
+
   void _onScrollToTopRequested() {
-    final bool activeNow = widget.activeCategoryListenable != null
-        ? widget.activeCategoryListenable!.value == widget.category
-        : widget.isPageActive;
-    if (!mounted || !activeNow || !_scrollController.hasClients) {
+    if (!mounted || !_active || !_scrollController.hasClients) {
       return;
     }
     if (_scrollController.offset <= 1.0) return;
@@ -530,7 +561,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
           if (_mainFrameInView.value != inView) {
             _mainFrameInView.value = inView;
           }
-          if (notification.scrollDelta != null) {
+          if (_active && notification.scrollDelta != null) {
             widget.onScrollDelta(
               notification.scrollDelta!,
               notification.metrics.pixels,
@@ -572,6 +603,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                   Padding(
                     padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 18),
                     child: _DeskSubcategoryOverviewCard(
+                      key: _overview,
                       category: widget.category,
                       albums: albums,
                       theme: theme,
@@ -1000,7 +1032,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
         final Widget rightWallPane = NotificationListener<ScrollUpdateNotification>(
           onNotification: (notification) {
             if (notification.metrics.axis == Axis.vertical &&
-                notification.scrollDelta != null) {
+                _active && notification.scrollDelta != null) {
               widget.onScrollDelta(
                 notification.scrollDelta!,
                 notification.metrics.pixels,
@@ -1218,7 +1250,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
     return NotificationListener<ScrollUpdateNotification>(
       onNotification: (notification) {
         if (notification.metrics.axis == Axis.vertical &&
-            notification.scrollDelta != null) {
+            _active && notification.scrollDelta != null) {
           widget.onScrollDelta(
             notification.scrollDelta!,
             notification.metrics.pixels,
@@ -1245,6 +1277,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
               child: KeyedSubtree(
                 key: const Key('desk_tablet_landscape_subcat_compact_stage'),
                 child: _DeskSubcategoryOverviewCard(
+                  key: _overview,
                   category: widget.category,
                   albums: albums,
                   theme: theme,
@@ -1471,6 +1504,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                             ),
                           ),
                           _DeskSubcategoryOverviewCard(
+                            key: _overview,
                             category: widget.category,
                             albums: albums,
                             theme: theme,
@@ -1502,7 +1536,7 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
                 child: NotificationListener<ScrollUpdateNotification>(
                   onNotification: (notification) {
                     if (notification.metrics.axis == Axis.vertical &&
-                        notification.scrollDelta != null) {
+                        _active && notification.scrollDelta != null) {
                       widget.onScrollDelta(
                         notification.scrollDelta!,
                         notification.metrics.pixels,
@@ -2168,6 +2202,7 @@ class _DeskCategoryCoverFanStack extends StatelessWidget {
 /// V8.0-M4 子分类「融合版」上半区：纯白大圆角总览卡 + 左侧 3D 切牌叠（仅切本分类精选照）+ 右侧杂志排版。
 class _DeskSubcategoryOverviewCard extends StatefulWidget {
   const _DeskSubcategoryOverviewCard({
+    super.key,
     required this.category,
     required this.albums,
     required this.theme,
@@ -2199,6 +2234,15 @@ class _DeskSubcategoryOverviewCard extends StatefulWidget {
 class _DeskSubcategoryOverviewCardState
     extends State<_DeskSubcategoryOverviewCard> {
   int _frontIndex = 0;
+  int _deckRevision = 0;
+
+  void resetPreview() {
+    if (_frontIndex == 0) return;
+    setState(() {
+      _frontIndex = 0;
+      _deckRevision++;
+    });
+  }
 
   List<LibraryPhotoEntry> _collectAllCategoryEntries() {
     final result = <LibraryPhotoEntry>[];
@@ -2276,7 +2320,7 @@ class _DeskSubcategoryOverviewCardState
             crossAxisAlignment: CrossAxisAlignment.center,
             children: <Widget>[
               CardSwapStack(
-                key: ValueKey<String>('subcat_swap_stack_${widget.category}'),
+                key: ValueKey((widget.category, _deckRevision)),
                 photos: featuredPhotos,
                 theme: theme,
                 screenWidth: widget.screenWidth,
@@ -2472,7 +2516,7 @@ class _DeskSubcategoryOverviewCardState
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               CardSwapStack(
-                key: ValueKey<String>('subcat_swap_stack_${widget.category}'),
+                key: ValueKey((widget.category, _deckRevision)),
                 photos: featuredPhotos,
                 theme: theme,
                 screenWidth: widget.screenWidth,

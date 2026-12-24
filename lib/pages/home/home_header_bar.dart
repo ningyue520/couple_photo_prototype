@@ -794,7 +794,11 @@ class _CategoryTabItemState extends State<_CategoryTabItem> {
     if (!mounted) return;
     final next = _compute();
     // 远端未进入插值区间的分类 Tab 在拖动期间严格零 rebuild。
-    if ((next.proximity - _proximity).abs() < 0.004 &&
+    if (next.proximity == _proximity && next.offsetX == _indicatorOffsetX) {
+      return;
+    }
+    if (next.proximity > 0 && next.proximity < 1 &&
+        (next.proximity - _proximity).abs() < 0.004 &&
         (next.offsetX - _indicatorOffsetX).abs() < 0.004) {
       return;
     }
@@ -822,7 +826,7 @@ class _CategoryTabItemState extends State<_CategoryTabItem> {
         behavior: HitTestBehavior.opaque,
         onLongPress: widget.editable ? widget.onLongPress : null,
         onTap: () {
-          V3HapticsBridge.trigger('glass_switch');
+          V3HapticsBridge.trigger('light_tap');
           widget.onSelect();
         },
         child: SizedBox(

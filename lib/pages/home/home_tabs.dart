@@ -57,7 +57,11 @@ class _HomeAlbumsTabView extends StatefulWidget {
   final ValueChanged<String> onLongPressCategory;
   final VoidCallback onAddCategoryTap;
   final ValueChanged<String> onPageCategoryChanged;
-  final Widget Function(BuildContext context, String category) pageBuilder;
+  final Widget Function(
+    BuildContext context,
+    String category,
+    ValueListenable<String> settledCategory,
+  ) pageBuilder;
 
   @override
   State<_HomeAlbumsTabView> createState() => _HomeAlbumsTabViewState();
@@ -65,6 +69,7 @@ class _HomeAlbumsTabView extends StatefulWidget {
 
 class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
   late final PageController _pageCtrl;
+  late final ValueNotifier<String> _settledCategory;
   int? _programmaticTargetPage;
   int _programmaticEpoch = 0;
   bool _isUserDragging = false;
@@ -76,6 +81,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
         .indexOf(widget.selectedCategory)
         .clamp(0, widget.tabs.isEmpty ? 0 : widget.tabs.length - 1);
     widget.categoryPageValue.value = initial.toDouble();
+    _settledCategory = ValueNotifier(widget.selectedCategory);
     _pageCtrl = PageController(initialPage: initial);
     _pageCtrl.addListener(_onPageScroll);
   }
@@ -115,6 +121,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
           _pageCtrl.jumpToPage(expectedIdx);
         }
         widget.categoryPageValue.value = expectedIdx.toDouble();
+        _settledCategory.value = widget.selectedCategory;
       } else if (currentPage == expectedIdx) {
         _programmaticTargetPage = null;
         _programmaticEpoch += 1;
@@ -141,6 +148,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
   void dispose() {
     _programmaticTargetPage = null;
     _programmaticEpoch += 1;
+    _settledCategory.dispose();
     _pageCtrl
       ..removeListener(_onPageScroll)
       ..dispose();
@@ -151,13 +159,15 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
     if (!_pageCtrl.hasClients || !mounted) return;
     final page = _pageCtrl.page;
     if (page == null) return;
-    if ((page - widget.categoryPageValue.value).abs() > 0.002) {
+    if (page == page.roundToDouble() ||
+        (page - widget.categoryPageValue.value).abs() > 0.002) {
       widget.categoryPageValue.value = page;
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final reduceMotion = AppMotion.reduceMotionOf(context);
     return Column(
       key: const ValueKey<String>('home_albums_tab'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -219,8 +229,13 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
                       .round()
                       .clamp(0, widget.tabs.length - 1);
                   final String settledCat = widget.tabs[settledIdx];
+                  // A second pointer can interrupt the ballistic scroll mid-page.
+                  if (((_pageCtrl.page ?? 0) - settledIdx).abs() > 0.0001) {
+                    return false;
+                  }
+                  widget.categoryPageValue.value = settledIdx.toDouble();
+                  _settledCategory.value = settledCat;
                   if (widget.selectedCategoryListenable.value != settledCat) {
-                    V3HapticsBridge.trigger('glass_switch');
                     widget.onPageCategoryChanged(settledCat);
                   }
                 }
@@ -229,7 +244,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
             },
             child: HomePageWindow(
               controller: _pageCtrl,
-              physics: const HomePagingPhysics(),
+              physics: HomePagingPhysics(albumGlide: !reduceMotion),
               itemCount: widget.tabs.length,
               onPageChanged: (idx) {
                 if (idx < 0 || idx >= widget.tabs.length) return;
@@ -243,15 +258,37 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
                 if (_isUserDragging) return;
                 final cat = widget.tabs[idx];
                 if (widget.selectedCategoryListenable.value != cat) {
-                  V3HapticsBridge.trigger('glass_switch');
                   widget.onPageCategoryChanged(cat);
                 }
               },
               itemBuilder: (context, index) {
                 final category = widget.tabs[index];
-                return RepaintBoundary(
+                final content = RepaintBoundary(
                   key: ValueKey<String>('cat_page_$category'),
-                  child: widget.pageBuilder(context, category),
+                  child: widget.pageBuilder(context, category, _settledCategory),
+                );
+                // Keep the photo subtree stable while the compositor moves it.
+                return AnimatedBuilder(
+                  animation: _pageCtrl,
+                  child: content,
+                  builder: (context, child) {
+                    final page = _pageCtrl.positions.length == 1 &&
+                            _pageCtrl.position.haveDimensions
+                        ? _pageCtrl.page
+                        : null;
+                    final current = page ?? widget.categoryPageValue.value;
+                    // Keep the same subtree when accessibility settings change.
+                    final delta = reduceMotion
+                        ? 0.0
+                        : (index - current).clamp(-1.0, 1.0);
+                    return Transform.translate(
+                      offset: Offset(-delta * 12, 0),
+                      child: Transform.scale(
+                        scale: 1 - 0.032 * delta.abs(),
+                        child: child,
+                      ),
+                    );
+                  },
                 );
               },
             ),

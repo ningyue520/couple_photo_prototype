@@ -104,3 +104,21 @@ These are widget counts, not frame durations. The x64 debug emulator
 exercised a four-photo album, category return by tap, filter reversal,
 three-photo drag selection and cold reopen. ARM64 hardware frame pacing
 and upgrade remain device checks.
+
+## QA 5245 album category motion
+
+Restore subtle depth and a longer glide for album categories only. Retain the
+quick handoff on nearly complete drags, the existing timeline physics, reduced
+motion and QA 5244 neighbor retention. Avoid an arrival buzz. Reset the
+outgoing list and preview only after a successful change. Verify intermediate
+frames, cancellation, reversal, tap navigation and return to the first card.
+
+QA 5245 keeps the existing velocity-aware interpolation. With half a page
+remaining, the nominal glide is about 309 ms instead of 165 ms. Remaining
+distances up to 24% of a page keep a 160 ms finish. The page transform
+tops out at 12 logical pixels of parallax and 3.2% scale reduction. Gesture
+settles are silent. Direct category taps use light feedback.
+
+The x64 debug emulator showed the preview at 2/4 after a canceled swipe and
+1/4 after switching away and back. The All category returned to the top.
+Measured frame pacing and perceived touch response on ARM64 remain unverified.

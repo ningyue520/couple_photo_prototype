@@ -201,6 +201,65 @@ void main() {
     );
   });
 
+  testWidgets('category glide keeps canceled drags and resets a departed page',
+      (tester) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final libraryStore = AlbumLibraryStore();
+    addTearDown(libraryStore.dispose);
+
+    await tester.pumpWidget(
+      buildAppWithViewport(
+        size: const Size(390, 844),
+        libraryStoreOverride: libraryStore,
+      ),
+    );
+    await pumpFrames(tester, 450);
+
+    for (var i = 0; i < 6; i++) {
+      libraryStore.createAlbum(title: 'Trip $i', category: '旅行');
+    }
+    await pumpFrames(tester, 500);
+    final pager = find.byType(PageView);
+    final controller = tester.widget<PageView>(pager).controller!;
+    final travelPage = find.byKey(const PageStorageKey<String>('cat_scroll_旅行'));
+    await tester.drag(pager, const Offset(-240, 0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(controller.page, inExclusiveRange(0.6, 0.999));
+    await pumpFrames(tester, 450);
+    final list = tester.widget<CustomScrollView>(travelPage).controller!;
+    final deck = find.descendant(of: travelPage, matching: find.byType(CardSwapStack));
+    await tester.tap(deck);
+    await pumpFrames(tester, 650);
+    expect(find.textContaining('2 / 9'), findsOneWidget);
+    // A partial reversal keeps the current category's reading position.
+    list.jumpTo(list.position.maxScrollExtent);
+    final saved = list.offset;
+    expect(saved, greaterThan(0));
+    await tester.drag(find.byType(PageView), const Offset(-90, 0));
+    await pumpFrames(tester, 500);
+    expect(controller.page, closeTo(1, 0.001));
+    expect(list.offset, closeTo(saved, 0.01));
+
+    await tester.tap(find.text('全部').first);
+    await pumpFrames(tester, 550);
+    expect(controller.page, closeTo(0, 0.001));
+    expect(list.offset, closeTo(0, 0.01));
+    await tester.drag(pager, const Offset(-250, 0));
+    await pumpFrames(tester, 550);
+    expect(find.textContaining('1 / 9'), findsOneWidget);
+    expect(tester.widget<CustomScrollView>(travelPage).controller!.offset, 0);
+    list.jumpTo(saved);
+    await tester.drag(pager, const Offset(-250, 0));
+    await pumpFrames(tester, 550);
+    expect(controller.page, closeTo(2, 0.001));
+    expect(list.offset, closeTo(0, 0.01));
+  });
+
   testWidgets('左右滑动切换分类栏目、主题氛围切换、情侣档案与全局搜索闭环', (tester) async {
     tester.view.physicalSize = const Size(1170, 2532);
     tester.view.devicePixelRatio = 3.0;
@@ -265,7 +324,7 @@ void main() {
     );
 
     // Swiping commits locally. Tapping the original tab must still navigate.
-    await tester.tap(find.text('\u5168\u90e8').first);
+    await tester.tap(find.text('全部').first);
     await pumpFrames(tester, 500);
     expect(controller.page, closeTo(0, 0.001));
     await tester.drag(find.byType(PageView), const Offset(-320, 0));

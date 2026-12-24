@@ -155,3 +155,7 @@
 - QA 5244 continues Google's f382c4f home branch. Inactive retained timeline regions must never end the foreground drag-selection session. Test a swipe followed by tapping the original tab because the old widget snapshot can predate a local notifier commit.
 - Measure both the first moves and the settle interval. A persistent page cache increased settle builds. A single idle viewport pass plus bounded retention kept adjacent content available. Reuse the same composite-key callback across local filter updates so the row delegate can skip rebuilding unchanged photos.
 - QA 5244 (ARM64, base 3244) matches the QA 5243 signer. SHA-256 a078d0ce6d52d1c23dc20445376b895b3c5187b3af5791d9d6adc17272a5d8d7. The source branch is perf/v125-home-5244. Keep the original Google workspace and probe files intact.
+
+- QA 5245 follows user feedback that QA 5244 album swipes felt abrupt. Keep album depth and distance-based easing independent of timeline paging. Reset outgoing content only on a completed page change. Tab selection can update before a tap animation ends, so do not reset on a header selection notification.
+- V12.5.0 ARM64 QA 5245 from build 3245 uses the QA 5244 certificate. SHA-256 f093c69267f6d16960613974a95b41b6ae454cd29f42a7be54152ac3e410988e.
+- Preserve page element identity across reduced-motion changes by making the transform neutral. Removing the transform wrapper resets the active deck. The emulator retained 2/4 across the setting change, then returned to 1/4 after changing category.

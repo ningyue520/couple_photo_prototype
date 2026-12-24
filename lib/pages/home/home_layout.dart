@@ -128,8 +128,9 @@ extension _HomeLayout on _HomeShellPageState {
                         _selectedCategoryNotifier.value = cat;
                       }
                     },
-                    pageBuilder: (ctx, category) => _buildCategoryGalleryPage(
+                    pageBuilder: (ctx, category, settled) => _buildCategoryGalleryPage(
                       ctx,
+                      settledCategory: settled,
                       category: category,
                       theme: theme,
                       tilt: tilt,
