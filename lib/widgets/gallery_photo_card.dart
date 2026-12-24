@@ -405,6 +405,8 @@ class GalleryPhotoCard extends StatelessWidget {
         selected: selectionMode ? isSelected : null,
         excludeSemantics: true,
         label: semanticDesc,
+        onTap: onTap,
+        onLongPress: onLongPress,
         child: AnimatedScale(
           scale: selectionMode && isSelected ? 0.94 : 1.0,
           duration: reduceMotion ? Duration.zero : AppMotion.quickSwitch,

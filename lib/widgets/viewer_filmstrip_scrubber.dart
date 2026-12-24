@@ -293,6 +293,10 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
       // 柔和吸附至精确帧中心
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || _isScrubbing) return;
+        if (AppMotion.reduceMotionOf(context)) {
+          _jumpStripToPage(settledIndex.toDouble());
+          return;
+        }
         if (_scrollController.hasClients &&
             _scrollController.position.haveDimensions) {
           final double snapOffset =
@@ -303,9 +307,7 @@ class _ViewerFilmstripScrubberState extends State<ViewerFilmstripScrubber> {
           if ((_scrollController.offset - snapOffset).abs() > 0.5) {
             _animateStripToOffset(
               snapOffset,
-              duration: AppMotion.reduceMotionOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 140),
+              duration: const Duration(milliseconds: 140),
             );
           }
         }
@@ -660,6 +662,7 @@ class _FilmstripFrameCell extends StatelessWidget {
       selected: isSelected,
       excludeSemantics: true,
       label: frameSemanticLabel,
+      onTap: onTap,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,

@@ -140,3 +140,5 @@
 
 - Audit 5852648: at either scroll limit, test removal while holding followed by a real detent change. Measure the removal frame separately from the crossing. Updating only the bounded scroll offset leaves the visual pivot wrong when the finger midpoint is now outside the card.
 - A viewer placeholder can outlive its media after a sync replacement. Check the loading state separately from the zoom exit. Keep the seeded photo identity after provider eviction. The album path must not scan all entries a second time merely to validate one thumbnail.
+
+- For the V12.5 filmstrip, reduced motion must jump to the rounded frame. Passing Duration.zero to ScrollController.animateTo asserts. Semantics with excludeSemantics must expose supported actions directly. Test the labeled node, since the outer repaint boundary can resolve to a different node.

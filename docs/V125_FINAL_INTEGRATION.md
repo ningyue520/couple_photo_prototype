@@ -21,3 +21,11 @@ overlap capture. Verify active edits keep the held photo and old row
 continuous and that the next crossing uses actual viewport bounds. Check
 viewer placeholders against the target media. Keep the same QA 5239
 boundaries and run the original reproducers, full suite and Android gates.
+
+## QA 5240 polish
+
+Check reduced-motion filmstrip snapping and screen-reader actions on the
+gallery card and filmstrip. Require a single activation, no unavailable
+long-press action, and alignment to the selected frame without animation.
+Keep pointer gestures and thumbnail layout unchanged. Run the full suite,
+analyzer and the V12 QA gate with split ARM64 code 5240 before archiving.
