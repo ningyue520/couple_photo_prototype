@@ -142,3 +142,4 @@
 - A viewer placeholder can outlive its media after a sync replacement. Check the loading state separately from the zoom exit. Keep the seeded photo identity after provider eviction. The album path must not scan all entries a second time merely to validate one thumbnail.
 
 - For the V12.5 filmstrip, reduced motion must jump to the rounded frame. Passing Duration.zero to ScrollController.animateTo asserts. Semantics with excludeSemantics must expose supported actions directly. Test the labeled node, since the outer repaint boundary can resolve to a different node.
+- QA 5240 was built from c010701 with build number 3240 plus ARM64 split offset. The verified Desktop/12.0 artifact SHA-256 is 5811a846bc5ec94cee13ff5d5a8d6e369a1ed75d392e90428bd4188877062db4. Do not reuse 5240. The x64 QA smoke run was disposable. ARM64 device upgrade, TalkBack and physical frame pacing remain pending.
