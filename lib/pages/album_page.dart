@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/rendering.dart' show BoxHitTestResult, PipelineOwner, RenderSliverGrid, RenderFractionalTranslation, RenderProxySliver, SliverHitTestResult, PaintingContext;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -68,6 +70,8 @@ import 'photo_viewer_page.dart';
 import 'quick_triage_page.dart';
 import 'vault_gate_page.dart';
 
+part 'album/grid_focus.dart';
+
 enum AlbumLayoutMode { editorial, grid }
 
 /// 页面一：沉浸式相册内页（V4 / V11 全尺寸响应式）：
@@ -114,11 +118,303 @@ class AlbumPage extends StatefulWidget {
   State<AlbumPage> createState() => _AlbumPageState();
 }
 
-class _AlbumPageState extends State<AlbumPage> {
-  final ScrollController _scrollController = ScrollController();
+class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
+  final _scrollController = _AlbumScrollController();
+  _GridFocus? _focus;
+  _GridFocus? _settlingRow;
+  // Reflow and caught tiles can outlive the gesture that started them.
+  final _reflowOrigins = <String, Offset>{};
+  final _caughtTiles = <String, _RenderTileTravel>{};
+
+  bool _pinchContact = false;
+  int _rowSettleToken = 0;
+  ValueListenable<PinchZoomProgress<int>>? _pinchProgressListenable;
+  Listenable? _rowMotionListenable;
+  late final _reflow = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 200),
+  )..addStatusListener((status) {
+    if (status == AnimationStatus.completed) _reflowOrigins.clear();
+  });
+  late final _rowSettle = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 220),
+  );
+
+  void _clearTileTravel() {
+    for (final tile in _caughtTiles.values.toList()) {
+      tile.clearFreeze();
+    }
+    _reflowOrigins.clear();
+  }
+
+  int _detentIndexForColumns(List<PinchZoomDetent<int>> detents, int columns) {
+    final idx = detents.indexWhere((d) => d.value == columns);
+    return idx >= 0 ? idx : 0;
+  }
+
+  _RenderTileTravel? _findActiveTileTravel(RenderBox box) {
+    RenderObject? node = box.parent;
+    while (node is RenderBox) {
+      if (node is _RenderTileTravel) {
+        final Offset frac = node.currentFraction();
+        if (node.isFrozen || frac.distanceSquared > 1e-8) {
+          return node;
+        }
+        return null;
+      }
+      node = node.parent;
+    }
+    return null;
+  }
+
+  (int, int, List<int>) _gridSlot(int index, List<AlbumDayChapter> chapters) {
+    final preceding = <int>[];
+    var local = index;
+    var groupLength = _cachedDisplayPhotos.length;
+    for (final chapter in chapters) {
+      if (local < chapter.photos.length) {
+        groupLength = chapter.photos.length;
+        break;
+      }
+      local -= chapter.photos.length;
+      preceding.add(chapter.photos.length);
+    }
+    return (local, groupLength, preceding);
+  }
+
+  // A library edit can move a held photo before the next pointer event.
+  // Transfer its painted position to the new slot before the viewport lays out.
+  bool _retainHeldFocus(_GridFocus focus) {
+    if (focus.isSettlingRelease ||
+        _scrollController.positions.length != 1 ||
+        AppMotion.reduceMotionOf(context)) {
+      return false;
+    }
+    final index = _cachedDisplayPhotos.indexWhere((p) => p.id == focus.id);
+    if (index < 0) return false;
+    final (local, length, preceding) = _gridSlot(index, _cachedDayChapters);
+    // A removed chapter also removes a header of independent height.
+    if (preceding.length != focus.precedingCounts.length) return false;
+    final position = _scrollController.position as _AlbumPosition;
+    final count = focus.activeColumns;
+    final oldX = focus.x(count) +
+        focus.currentShift(_pinchProgressListenable?.value, _rowSettle.value) +
+        focus.frozenTravelX;
+    final oldY = focus.y(count) +
+        (focus.frozenTravel == null ? 0.0 : focus.initialTravelY);
+    _reflowOrigins.remove(focus.id);
+    focus.reanchorInPlace(
+      nextId: focus.id,
+      nextIndex: index,
+      nextLocalIndex: local,
+      nextGroupLength: length,
+      nextPrecedingCounts: preceding,
+      nextColumns: count,
+      nextDetentIndex: focus.activeDetentIndex,
+      nextScroll: position.pixels,
+      remainingDx: 0,
+      nextFraction: focus.fraction,
+    );
+    focus.activeShift = oldX - focus.x(count);
+    focus.scroll += focus.y(count) - oldY;
+    position.pinchTarget = focus.scroll;
+    return true;
+  }
+
+  void _captureFocus(
+    Offset center,
+    int columns,
+    List<PinchZoomDetent<int>> detents,
+  ) {
+    _pinchContact = true;
+    ++_rowSettleToken;
+    final previous = _rowSettle.isAnimating ? _settlingRow : _focus;
+    _focus = null;
+    final int detentIndex = _detentIndexForColumns(detents, columns);
+    if (_scrollController.positions.length != 1) {
+      if (!_rowSettle.isAnimating) _rowSettle.value = 0;
+      return;
+    }
+    final stage = _scrollableStageKey.currentContext?.findRenderObject();
+    if (stage is! RenderBox || !stage.hasSize) {
+      if (!_rowSettle.isAnimating) _rowSettle.value = 0;
+      return;
+    }
+    final bounds = stage.localToGlobal(Offset.zero) & stage.size;
+    var best = double.infinity;
+    GridDragSelectItem? nearestItem;
+    RenderBox? nearestBox;
+    Offset fraction = Offset.zero;
+    double width = 0;
+    for (final entry in _itemKeys.entries) {
+      final ctx = entry.value.currentContext;
+      final box = ctx?.findRenderObject();
+      if (ctx == null ||
+          box is! RenderBox ||
+          !box.attached ||
+          !box.hasSize ||
+          box.size.isEmpty) {
+        continue;
+      }
+      final transform = box.getTransformTo(null);
+      final rect = Rect.fromPoints(
+        MatrixUtils.transformPoint(transform, Offset.zero),
+        MatrixUtils.transformPoint(transform, box.size.bottomRight(Offset.zero)),
+      );
+      if (!rect.overlaps(bounds) || !rect.isFinite) continue;
+      final nearest = Offset(
+        center.dx.clamp(rect.left, rect.right),
+        center.dy.clamp(rect.top, rect.bottom),
+      );
+      final distance = (nearest - center).distanceSquared;
+      if (distance > best) continue;
+      // An independently returning tile can overlap a stationary neighbour.
+      // A repeat grab should stop that return, not select the tile behind it.
+      if (distance == best &&
+          (distance != 0 || _findActiveTileTravel(box)?.isFrozen != true)) {
+        continue;
+      }
+      final item = ctx.findAncestorWidgetOfExactType<GridDragSelectItem>();
+      if (item == null) continue;
+      final point = box.globalToLocal(nearest);
+      nearestItem = item;
+      nearestBox = box;
+      width = box.size.width;
+      fraction = Offset(
+        (point.dx / width).clamp(0.0, 1.0),
+        (point.dy / box.size.height).clamp(0.0, 1.0),
+      );
+      best = distance;
+      if (best == 0 && _findActiveTileTravel(box)?.isFrozen == true) break;
+    }
+    if (nearestItem == null || nearestBox == null) {
+      if (!_rowSettle.isAnimating) _rowSettle.value = 0;
+      return;
+    }
+    final _RenderTileTravel? activeTravel = _findActiveTileTravel(nearestBox);
+    final Offset frozenTravelOffset =
+        activeTravel?.freezeAtCurrentPixelOffset() ?? Offset.zero;
+    if (activeTravel != null) {
+      final id = nearestItem.itemKey;
+      _caughtTiles[id] = activeTravel;
+      activeTravel.onThaw = () {
+        if (identical(_caughtTiles[id], activeTravel)) _caughtTiles.remove(id);
+      };
+    }
+    final (local, groupLength, preceding) =
+        _gridSlot(nearestItem.index, _lastChapters);
+    if (previous != null &&
+        _rowSettle.isAnimating &&
+        (previous.id == nearestItem.itemKey ||
+            previous.sameRowAs(
+              candidateLocalIndex: local,
+              candidatePrecedingCounts: preceding,
+              candidateColumns: columns,
+            ))) {
+      // 半归位期间重新捏住同一张照片任意位置，或同一物理行的相邻照片：
+      // 保留该行当前水平补偿并冻结飞行中的 _TileTravel，按第二次真实落点重算图内比例并原地重锚，
+      // 停止 _rowSettle 但不修改 _rowSettle.value，确保落指静止及反向换列均零跳变。
+      final double remainingDx = previous.currentShift(
+        _pinchProgressListenable?.value,
+        _rowSettle.value,
+      );
+      _rowSettle.stop();
+      _settlingRow = null;
+      previous.reanchorInPlace(
+        nextId: nearestItem.itemKey,
+        nextIndex: nearestItem.index,
+        nextLocalIndex: local,
+        nextGroupLength: groupLength,
+        nextPrecedingCounts: preceding,
+        nextColumns: columns,
+        nextDetentIndex: detentIndex,
+        nextScroll: _scrollController.offset,
+        remainingDx: remainingDx,
+        nextFraction: fraction,
+        nextWidth: width,
+        nextFrozenTravel: activeTravel,
+        nextFrozenTravelOffset: frozenTravelOffset,
+      );
+      _focus = previous;
+      return;
+    }
+    if (previous != null &&
+        !_rowSettle.isAnimating &&
+        !identical(previous.frozenTravel, activeTravel)) {
+      previous.clearFrozenTravel();
+    }
+    // 换捏不同行照片时，若旧焦点行仍在平滑归位，保持其继续平滑收尾而非突兀归零，
+    // 仅在真正发生下一次跨档重建时才重置 _rowSettle。
+    if (!_rowSettle.isAnimating) {
+      _rowSettle.value = 0;
+    }
+    _focus = _GridFocus(
+      nearestItem.itemKey,
+      nearestItem.index,
+      local,
+      groupLength,
+      preceding,
+      fraction,
+      width,
+      columns,
+      _scrollController.offset,
+      initialDetentIndex: detentIndex,
+      frozenTravel: activeTravel,
+      frozenTravelOffset: frozenTravelOffset,
+    );
+  }
+
+  void _alignFocus(int columns, List<PinchZoomDetent<int>> detents) {
+    final focus = _focus;
+    if (focus == null ||
+        (_rowSettle.isAnimating &&
+            _rowSettle.status == AnimationStatus.reverse &&
+            focus.isSettlingRelease) ||
+        _scrollController.positions.length != 1 ||
+        focus.index >= _cachedDisplayPhotos.length ||
+        _cachedDisplayPhotos[focus.index].id != focus.id) {
+      return;
+    }
+    final position = _scrollController.position as _AlbumPosition;
+    position.pinchTarget =
+        focus.scroll +
+        focus.y(columns) -
+        focus.y(focus.columns) -
+        focus.initialTravelY;
+    if (AppMotion.reduceMotionOf(context)) {
+      focus.clearFrozenTravel();
+      return;
+    }
+    final stage = _scrollableStageKey.currentContext?.findRenderObject();
+    if (stage is! RenderBox || !stage.hasSize) return;
+    final bounds = stage.localToGlobal(Offset.zero) & stage.size;
+    _clearTileTravel();
+    for (final entry in _itemKeys.entries) {
+      if (entry.key == focus.id) continue;
+      final box = entry.value.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+      final center = box.localToGlobal(box.size.center(Offset.zero));
+      if (center.isFinite && bounds.inflate(box.size.height).contains(center)) {
+        _reflowOrigins[entry.key] = center;
+      }
+    }
+    focus.onColumnsChanged(
+      nextColumns: columns,
+      nextDetentIndex: _detentIndexForColumns(detents, columns),
+      progress: _pinchProgressListenable?.value,
+      settleValue: _rowSettle.value,
+    );
+    _settlingRow = null;
+    _rowSettle.stop();
+    _rowSettle.value = 1;
+    _reflow.forward(from: 0);
+  }
+
   final ScopedPhotoVisibilityNotifier _hiddenSourcePhotoId =
       ScopedPhotoVisibilityNotifier();
   final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
+  int _newSourceKeys = 0;
   final Map<String, GlobalKey> _chapterKeys = <String, GlobalKey>{};
   final GlobalKey _scrollableStageKey = GlobalKey(
     debugLabel: 'album_scrollable_stage',
@@ -201,34 +497,43 @@ class _AlbumPageState extends State<AlbumPage> {
     return _gridPinchDetents;
   }
 
+  static const double _gridSpacing = 8;
+
+  static EdgeInsets _gridInsets(AppWindowSpec spec) {
+    if (spec.useLeftNavRail) return const EdgeInsets.fromLTRB(12, 0, 16, 0);
+    return EdgeInsets.symmetric(
+      horizontal: spec.isTabletDevice ? spec.horizontalPadding : 16,
+    );
+  }
+
   int _resolveEffectiveGridColumns(AppWindowSpec spec) {
-    final detents = _gridDetentsFor(spec);
-    if (detents.any((d) => d.value == _gridColumns)) {
-      if (spec.isPhoneLandscape) {
-        return spec.gridColumnsForWidth(
-          spec.width - 32.0,
-          targetTileWidth: 168.0,
-          minCols: 3,
-          maxCols: 5,
-        );
-      }
-      return _gridColumns;
+    if (spec.isPhoneLandscape) {
+      return _landscapePhoneColumns ??
+          spec.gridColumnsForWidth(
+            spec.width - 32.0,
+            targetTileWidth: 168.0,
+            minCols: 3,
+            maxCols: 5,
+          );
     }
     if (spec.useLeftNavRail) {
       return _gridColumns.clamp(4, 6);
-    }
-    if (spec.isPhoneLandscape) {
-      return spec.gridColumnsForWidth(
-        spec.width - 32.0,
-        targetTileWidth: 168.0,
-        minCols: 3,
-        maxCols: 5,
-      );
     }
     if (spec.isTabletDevice && spec.isPortrait) {
       return _gridColumns.clamp(3, 5);
     }
     return _gridColumns.clamp(2, 4);
+  }
+
+  void _setGridColumns(AppWindowSpec spec, int columns) {
+    setState(() {
+      _layoutMode = AlbumLayoutMode.grid;
+      if (spec.isPhoneLandscape) {
+        _landscapePhoneColumns = columns;
+      } else {
+        _gridColumns = columns;
+      }
+    });
   }
 
   void _cycleGridColumns(AppWindowSpec spec) {
@@ -238,14 +543,10 @@ class _AlbumPageState extends State<AlbumPage> {
     final int idx = detents.indexWhere((d) => d.value == current);
     final int nextCols = detents[(idx + 1) % detents.length].value;
     V3HapticsBridge.trigger('light_tap');
-    setState(() {
-      if (_layoutMode != AlbumLayoutMode.grid) {
-        _layoutMode = AlbumLayoutMode.grid;
-      }
-      _gridColumns = nextCols;
-    });
+    _setGridColumns(spec, nextCols);
   }
 
+  int? _landscapePhoneColumns;
   AlbumLayoutMode _layoutMode = AlbumLayoutMode.editorial;
   AlbumPhotoFilter _photoFilter = AlbumPhotoFilter.all;
   int _gridColumns = 3;
@@ -312,6 +613,9 @@ class _AlbumPageState extends State<AlbumPage> {
         !identical(oldWidget.libraryStore, widget.libraryStore) ||
         !identical(oldWidget.coupleSpaceStore, widget.coupleSpaceStore) ||
         !identical(oldWidget.interactionStore, widget.interactionStore)) {
+      _focus = null;
+      _settlingRow = null;
+      _clearTileTravel();
       _cachedLibRev = -1;
       _cachedIntRev = -1;
       _cachedAlbumRef = null;
@@ -319,6 +623,7 @@ class _AlbumPageState extends State<AlbumPage> {
       _cachedRailChapterSig = '';
       if (oldWidget.albumId != widget.albumId) {
         _itemKeys.clear();
+        _newSourceKeys = 0;
         _chapterKeys.clear();
         _selectedPhotoIds.clear();
         _isSelecting = false;
@@ -343,6 +648,11 @@ class _AlbumPageState extends State<AlbumPage> {
     _chapterDetectThrottleTimer = null;
     _programmaticChapterJumpUnlockTimer?.cancel();
     _programmaticChapterJumpUnlockTimer = null;
+    _clearTileTravel();
+    _settlingRow = null;
+    _focus = null;
+    _reflow.dispose();
+    _rowSettle.dispose();
     _scrollController
       ..removeListener(_onScroll)
       ..dispose();
@@ -954,7 +1264,18 @@ class _AlbumPageState extends State<AlbumPage> {
   }
 
   GlobalKey _keyForPhoto(String photoId) {
-    return _itemKeys.putIfAbsent(photoId, GlobalKey.new);
+    return _itemKeys.putIfAbsent(photoId, () {
+      // Sweep in batches after sliver reparenting and disposal have finished.
+      // Pinch capture should not scan every photo visited since page entry.
+      if (++_newSourceKeys == 128) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _newSourceKeys = 0;
+          if (!mounted) return;
+          _itemKeys.removeWhere((_, key) => key.currentContext == null);
+        });
+      }
+      return GlobalKey();
+    });
   }
 
   Rect? _resolveSourceRect(String photoId) {
@@ -986,7 +1307,7 @@ class _AlbumPageState extends State<AlbumPage> {
     required double horizontalPadding,
     required double textScale,
   }) {
-    const double spacing = 8.0;
+    const double spacing = _gridSpacing;
     const double aspect = 0.92;
     final double gridW = math.max(
       48.0,
@@ -1123,6 +1444,13 @@ class _AlbumPageState extends State<AlbumPage> {
     }
   }
 
+  double _gridStageWidth(AppWindowSpec spec, double width) {
+    if (spec.useLeftNavRail) {
+      return math.max(320.0, width - TabletAlbumSplitView.leftRailWidth);
+    }
+    return spec.isTabletDevice ? math.min(width, spec.contentMaxWidth) : width;
+  }
+
   Future<void> _openViewer(
     AlbumModel album,
     List<PhotoItem> photos,
@@ -1136,39 +1464,29 @@ class _AlbumPageState extends State<AlbumPage> {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final windowSpec = AppWindowSpec.of(context);
-    final tier = _layoutMode == AlbumLayoutMode.editorial
-        ? PhotoDecodeTier.editorialCard
-        : PhotoDecodeTier.microGrid;
-    final double fallbackLogicalW = _layoutMode == AlbumLayoutMode.editorial
-        ? screenWidth * 0.92
-        : screenWidth / 3;
+    final grid = _layoutMode == AlbumLayoutMode.grid;
+    final width = grid ? _gridStageWidth(windowSpec, screenWidth) : screenWidth * 0.92;
+    final columns = grid ? _resolveEffectiveGridColumns(windowSpec) : null;
+    ImageProvider thumbnail(PhotoItem photo) => PhotoImageProviders.stillForTier(
+      photo.assetPath,
+      tier: grid ? PhotoDecodeTier.microGrid : PhotoDecodeTier.editorialCard,
+      logicalScreenWidth: width,
+      devicePixelRatio: dpr,
+      columns: columns,
+      isAnimated: photo.isAnimatedImage,
+      sha256: photo.sha256,
+    );
 
     final entries = <LibraryPhotoEntry>[
       for (final p in photos) LibraryPhotoEntry(album: album, photo: p),
     ];
     final initial = photos[index];
-    final ImageProvider resolvedInitialProvider =
-        initialProvider ??
-        PhotoImageProviders.stillForTier(
-          initial.assetPath,
-          tier: tier,
-          logicalScreenWidth: fallbackLogicalW,
-          devicePixelRatio: dpr,
-          isAnimated: initial.isAnimatedImage,
-          sha256: initial.sha256,
-        );
+    final resolvedInitialProvider = initialProvider ?? thumbnail(initial);
     final thumbProviders = _AlbumLazyThumbProviderMap(
       photos: photos,
       seedPhotoId: initial.id,
       seedProvider: resolvedInitialProvider,
-      resolveFallback: (p) => PhotoImageProviders.stillForTier(
-        p.assetPath,
-        tier: tier,
-        logicalScreenWidth: fallbackLogicalW,
-        devicePixelRatio: dpr,
-        isAnimated: p.isAnimatedImage,
-        sha256: p.sha256,
-      ),
+      resolveFallback: thumbnail,
     );
 
     final handle = PhotoZoomHandle(
@@ -2963,6 +3281,19 @@ class _AlbumPageState extends State<AlbumPage> {
                   for (final chapter in _cachedDayChapters) ...chapter.photos,
                 ])
               : filteredPhotos;
+          // A revision can append photos without changing either tracked row.
+          bool moved(_GridFocus row) =>
+              row.index >= _cachedDisplayPhotos.length ||
+              _cachedDisplayPhotos[row.index].id != row.id;
+          final focus = _focus;
+          if (focus != null && moved(focus) && !_retainHeldFocus(focus)) {
+            _focus = null;
+          }
+          final settling = _settlingRow;
+          if (settling != null && moved(settling)) {
+            _settlingRow = null;
+            _rowSettle.stop();
+          }
           if (_chapterKeys.isNotEmpty) {
             final liveChapterKeys = <String>{
               for (final c in _cachedDayChapters) c.dateKey,
@@ -3263,29 +3594,113 @@ class _AlbumPageState extends State<AlbumPage> {
           theme: theme,
           detents: activeGridDetents,
           activeValue: effectiveGridCols,
+          gridLayout: (
+            spacing: _gridSpacing,
+            horizontalInsets: _gridInsets(windowSpec).horizontal,
+            maxWidth: isTabletPortrait
+                ? windowSpec.contentMaxWidth
+                : double.infinity,
+          ),
           enabled: _layoutMode == AlbumLayoutMode.grid &&
               displayPhotos.isNotEmpty &&
               !_isReordering,
           soundEnabled: widget.libraryStore.pinchDetentSoundEnabled,
+          snapHapticCooldownMs: 72,
           dialTopInset: isTabletLandscape
               ? 18.0
-              : MediaQuery.paddingOf(context).top + 56.0,
+              : MediaQuery.paddingOf(context).top +
+                  (effectivePinned ? 100.0 : 56.0),
+          onFirstContact: () => _pinchContact = false,
+          onPinchStart: (center) =>
+              _captureFocus(center, effectiveGridCols, activeGridDetents),
+          onPinchEnd: () {
+            // 使用单调令牌守护松手清理：二次捏合打断 _rowSettle.reverse() 时绝不误清 _focus。
+            final released = _focus;
+            final int token = ++_rowSettleToken;
+            if (released == null) {
+              // An edit invalidates the grid coordinates, but a caught tile
+              // can still be mounted and waiting for this pointer release.
+              for (final tile in _caughtTiles.values.toList()) {
+                if (AppMotion.reduceMotionOf(context)) {
+                  tile.clearFreeze();
+                } else {
+                  tile.releaseWith(this, _rowSettle.duration!);
+                }
+              }
+              return;
+            }
+            final reduceMotion = AppMotion.reduceMotionOf(context);
+            if (reduceMotion) {
+              released.clearFrozenTravel();
+            } else {
+              released.releaseFrozenTravel(this, _rowSettle.duration!);
+            }
+            final bool needsSettle =
+                !reduceMotion &&
+                released.beginRelease(
+                  _pinchProgressListenable?.value,
+                  _rowSettle.value,
+                );
+            if (!needsSettle) {
+              if (!_rowSettle.isAnimating) {
+                _rowSettle.value = 0;
+              }
+              if (_reflow.isAnimating) {
+                void onReflowDone(AnimationStatus status) {
+                  if (status == AnimationStatus.completed ||
+                      status == AnimationStatus.dismissed) {
+                    _reflow.removeStatusListener(onReflowDone);
+                    if (mounted &&
+                        token == _rowSettleToken &&
+                        identical(_focus, released)) {
+                      _focus = null;
+                    }
+                  }
+                }
+                _reflow.addStatusListener(onReflowDone);
+              } else {
+                _focus = null;
+              }
+              return;
+            }
+            _settlingRow = released;
+            _rowSettle.value = 1;
+            unawaited(
+              _rowSettle.reverse().then<void>((_) {
+                if (identical(_settlingRow, released)) _settlingRow = null;
+                if (mounted &&
+                    token == _rowSettleToken &&
+                    identical(_focus, released)) {
+                  _focus = null;
+                }
+              }, onError: (_) {}),
+            );
+          },
           onDetentChanged: (nextCols) {
-            if (_gridColumns != nextCols && mounted) {
-              setState(() => _gridColumns = nextCols);
+            _alignFocus(nextCols, activeGridDetents);
+            if (mounted &&
+                _resolveEffectiveGridColumns(windowSpec) != nextCols) {
+              _setGridColumns(windowSpec, nextCols);
             }
           },
           builder: (context, scrollLockListenable, progressListenable) {
-            final List<String> orderedGridIds = displayPhotos
-                .map((p) => p.id)
-                .toList(growable: false);
+            if (!identical(_pinchProgressListenable, progressListenable)) {
+              _pinchProgressListenable = progressListenable;
+              _rowMotionListenable = Listenable.merge(<Listenable>[
+                _rowSettle,
+                progressListenable,
+              ]);
+            }
+            final canDragSelect = _isSelecting &&
+                _layoutMode == AlbumLayoutMode.grid &&
+                !_isReordering &&
+                displayPhotos.isNotEmpty;
             return GridDragSelectRegion(
               controller: _dragSelectController,
-              enabled: _isSelecting &&
-                  _layoutMode == AlbumLayoutMode.grid &&
-                  !_isReordering &&
-                  displayPhotos.isNotEmpty,
-              orderedItemKeys: orderedGridIds,
+              enabled: canDragSelect,
+              orderedItemKeys: canDragSelect
+                  ? displayPhotos.map((p) => p.id).toList(growable: false)
+                  : const <String>[],
               scrollController: _scrollController,
               isSelected: (photoId) => _selectedPhotoIds.contains(photoId),
               onApplySelection: (photoId, targetSelected) {
@@ -3321,6 +3736,7 @@ class _AlbumPageState extends State<AlbumPage> {
                   controller: _scrollController,
                   scrollCacheExtent: windowSpec.scrollCacheExtentSpec,
                   physics: LockableBouncingScrollPhysics(
+                    keepDragRecognizer: true,
                     lockedListenable: scrollLockListenable,
                     secondaryLockedListenable:
                         _dragSelectController.isDraggingListenable,
@@ -3515,14 +3931,21 @@ class _AlbumPageState extends State<AlbumPage> {
                           isTabletLandscape: isTabletLandscape,
                         )
                       else
-                        ..._buildGridSlivers(
-                          album,
-                          displayPhotos,
-                          dayChapters,
-                          theme,
-                          windowSpec: windowSpec,
-                          effectiveGridCols: effectiveGridCols,
-                          effectiveFilter: effectiveFilter,
+                        ValueListenableBuilder<PinchZoomProgress<int>>(
+                          valueListenable: progressListenable,
+                          builder: (_, progress, grid) =>
+                              _PinchGridLayer(progress: progress, child: grid!),
+                          child: SliverMainAxisGroup(
+                            slivers: _buildGridSlivers(
+                              album,
+                              displayPhotos,
+                              dayChapters,
+                              theme,
+                              windowSpec: windowSpec,
+                              effectiveGridCols: effectiveGridCols,
+                              effectiveFilter: effectiveFilter,
+                            ),
+                          ),
                         ),
                       SliverToBoxAdapter(
                         child: _buildClosingFooter(album, theme),
@@ -4347,21 +4770,17 @@ class _AlbumPageState extends State<AlbumPage> {
     final bool isTabletLandscape = windowSpec.useLeftNavRail;
     final bool isTabletPortrait =
         windowSpec.isTabletDevice && !isTabletLandscape;
-    final double stageWidth = isTabletLandscape
-        ? math.max(320.0, screenWidth - TabletAlbumSplitView.leftRailWidth)
-        : (isTabletPortrait
-              ? math.min(screenWidth, windowSpec.contentMaxWidth)
-              : screenWidth);
+    final stageWidth = _gridStageWidth(windowSpec, screenWidth);
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final double leftPad = isTabletLandscape
-        ? 12.0
-        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
-    final double rightPad = isTabletLandscape
-        ? 16.0
-        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
-    final double hPad = isTabletLandscape
-        ? 14.0
-        : (isTabletPortrait ? windowSpec.horizontalPadding : 16.0);
+    final insets = _gridInsets(windowSpec);
+    final leftPad = insets.left;
+    final rightPad = insets.right;
+    final hPad = insets.horizontal / 2;
+
+    final focalIndex = _focus?.index ?? -1;
+    final focalKey = focalIndex < 0
+        ? null
+        : GlobalObjectKey(_keyForPhoto(_focus!.id));
 
     Widget buildGridTile(PhotoItem photo, int globalIndex) {
       final standardProvider = PhotoImageProviders.sharedGridTile(
@@ -4405,7 +4824,7 @@ class _AlbumPageState extends State<AlbumPage> {
                     : (syncBadgeTick > 0 ? '已同步' : null),
                 onTap: withSourceKey
                     ? () {
-                        if (_dragSelectController.shouldSuppressTap) return;
+                        if (_pinchContact || _dragSelectController.shouldSuppressTap) return;
                         if (_isReordering) return;
                         if (_isSelecting) {
                           V3HapticsBridge.trigger('light_tap');
@@ -4427,6 +4846,7 @@ class _AlbumPageState extends State<AlbumPage> {
                 onLongPress: (!withSourceKey || _isReordering)
                     ? null
                     : () {
+                        if (_pinchContact) return;
                         V3HapticsBridge.trigger('light_tap');
                         setState(() {
                           _isSelecting = true;
@@ -4452,7 +4872,7 @@ class _AlbumPageState extends State<AlbumPage> {
 
       if (_isReordering && effectiveFilter == AlbumPhotoFilter.all) {
         final double tileWidth =
-            ((stageWidth - hPad * 2 - (effectiveGridCols - 1) * 8.0) /
+            ((stageWidth - hPad * 2 - (effectiveGridCols - 1) * _gridSpacing) /
                     effectiveGridCols)
                 .clamp(68.0, 180.0);
         return DragTarget<String>(
@@ -4565,11 +4985,33 @@ class _AlbumPageState extends State<AlbumPage> {
         );
       }
 
-      return GridDragSelectItem(
+      final item = GridDragSelectItem(
+        key: globalIndex == focalIndex ? focalKey : null,
         controller: _isSelecting ? _dragSelectController : null,
         itemKey: photo.id,
         index: globalIndex,
         child: card,
+      );
+      final origin = _caughtTiles[photo.id]?._origin ?? _reflowOrigins[photo.id];
+      final tile = origin == null
+          ? item
+          : _TileTravel(origin: origin, animation: _reflow, child: item);
+      final focus = _settlingRow ?? _focus;
+      final progressListenable = _pinchProgressListenable;
+      final rowMotion = _rowMotionListenable;
+      if (focus == null ||
+          focus.activeShift == 0 ||
+          progressListenable == null ||
+          rowMotion == null) {
+        return tile;
+      }
+      return focus.positionTile(
+        globalIndex,
+        effectiveGridCols,
+        _rowSettle,
+        progressListenable,
+        rowMotion,
+        tile,
       );
     }
 
@@ -4609,7 +5051,9 @@ class _AlbumPageState extends State<AlbumPage> {
             ),
           ),
         );
-        final Widget chapterGrid = SliverGrid(
+        final Widget chapterGrid = _AlbumGrid(
+          focalIndex: focalIndex - startOffset,
+          focalKey: focalIndex >= startOffset && focalIndex < offset ? focalKey : null,
           delegate: SliverChildBuilderDelegate(
             (context, idx) =>
                 buildGridTile(chapter.photos[idx], startOffset + idx),
@@ -4617,9 +5061,9 @@ class _AlbumPageState extends State<AlbumPage> {
           ),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: effectiveGridCols,
-            crossAxisSpacing: 8,
+            crossAxisSpacing: _gridSpacing,
             mainAxisSpacing: 8,
-            childAspectRatio: 0.92,
+            childAspectRatio: _GridFocus.aspect,
           ),
         );
         slivers.add(
@@ -4639,7 +5083,9 @@ class _AlbumPageState extends State<AlbumPage> {
       return slivers;
     }
 
-    final Widget plainGrid = SliverGrid(
+    final Widget plainGrid = _AlbumGrid(
+      focalIndex: focalIndex,
+      focalKey: focalKey,
       key: isTabletLandscape ? const Key('split_right_pane_top') : null,
       delegate: SliverChildBuilderDelegate(
         (context, index) => buildGridTile(photos[index], index),
@@ -4647,9 +5093,9 @@ class _AlbumPageState extends State<AlbumPage> {
       ),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: effectiveGridCols,
-        crossAxisSpacing: 8,
+        crossAxisSpacing: _gridSpacing,
         mainAxisSpacing: 8,
-        childAspectRatio: 0.92,
+        childAspectRatio: _GridFocus.aspect,
       ),
     );
     return <Widget>[
@@ -5808,7 +6254,8 @@ class _AlbumLazyThumbProviderMap extends MapBase<String, ImageProvider> {
     if (existing != null) return existing;
     final map = <String, PhotoItem>{};
     for (final p in _photos) {
-      map[p.id] = p;
+      // Match the first occurrence selected by the viewer for legacy duplicates.
+      map[p.id] ??= p;
     }
     _photoIndex = map;
     return map;

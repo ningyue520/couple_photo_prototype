@@ -587,6 +587,7 @@ extension _PhotoViewerPart04 on _PhotoViewerPageState {
                                   currentIndex: safeIdx,
                                   theme: theme,
                                   visible: overlayVisible,
+                                  sharedThumbWidth: _sharedFilmstripThumbWidth,
                                   pageListenable: _pageController,
                                   pageReader: () {
                                     if (_pageController

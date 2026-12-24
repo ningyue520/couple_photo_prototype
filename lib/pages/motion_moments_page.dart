@@ -237,6 +237,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
         logicalScreenWidth: cellWidth,
         devicePixelRatio: dpr,
         isAnimated: entry.photo.isAnimatedImage,
+        sha256: entry.photo.sha256,
       );
     }
 
@@ -1214,6 +1215,7 @@ class _MotionMomentsPageState extends State<MotionMomentsPage> {
                                   logicalScreenWidth: cellWidth,
                                   devicePixelRatio: dpr,
                                   isAnimated: entry.photo.isAnimatedImage,
+                                  sha256: entry.photo.sha256,
                                 );
                                 final totalHearts = widget.interactionStore
                                     .heartCountFor(entry.photo);

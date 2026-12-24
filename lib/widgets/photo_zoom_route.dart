@@ -513,11 +513,16 @@ class PhotoZoomRoute extends PageRoute<void> {
             dpr,
           )
         : handle.activeProvider;
-    final ImageProvider fallbackThumb = _resolveCachedFallbackThumb(
-      handle.activePhoto,
-      screenSize.width,
-      dpr,
-    );
+    // Photo IDs can be reused in other albums or survive media replacement.
+    final active = handle.activePhoto;
+    final initial = handle.initialPhoto;
+    final sameMedia = active.id == initial.id &&
+        active.assetPath == initial.assetPath &&
+        active.sha256 == initial.sha256 &&
+        active.isAnimatedImage == initial.isAnimatedImage;
+    final ImageProvider fallbackThumb = sameMedia
+        ? handle.initialProvider
+        : _resolveCachedFallbackThumb(active, screenSize.width, dpr);
 
     // 基准尺寸全程恒定，图像与阴影全部通过纯 GPU 仿射矩阵变换映射，零每帧子布局重排。
     final double baseW = math.max(1.0, screenTargetRect.width);

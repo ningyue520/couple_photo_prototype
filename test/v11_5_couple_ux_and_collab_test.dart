@@ -908,7 +908,7 @@ void main() {
         final firstGridTile = tester.getRect(
           find
               .descendant(
-                of: find.byType(SliverGrid),
+                of: find.bySubtype<SliverGrid>(),
                 matching: find.byType(GalleryPhotoCard),
               )
               .first,

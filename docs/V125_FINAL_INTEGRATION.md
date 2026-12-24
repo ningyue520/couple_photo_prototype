@@ -1,0 +1,15 @@
+# V12.5 final integration
+
+Combine QA 5239 (acdd3ef) and the album and viewer candidate (15ce183)
+on an isolated local branch. Preserve both histories, user data, version,
+timeline behavior and edge spacing. No distribution or physical device work.
+
+1. Resolve documentation overlap. Check media identity and focus continuity,
+   including edits during a hold, duplicate IDs and overlapping tiles.
+2. Require focused evidence before changing product behavior. Check all
+   archived reproducers unmodified, static analysis, the full Flutter suite,
+   native import tests, debug build and merged manifests.
+3. Replay the 5000-photo profile probe on disposable Android x64 emulators
+   with both graphics configurations. Report 3-to-4 timings separately
+   from functional acceptance. Device pacing and long runs remain separate.
+4. Archive results, limitations and the exact review range outside the tree.

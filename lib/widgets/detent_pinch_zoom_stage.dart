@@ -21,11 +21,13 @@ class LockableBouncingScrollPhysics extends BouncingScrollPhysics {
   const LockableBouncingScrollPhysics({
     required this.lockedListenable,
     this.secondaryLockedListenable,
+    this.keepDragRecognizer = false,
     super.parent,
   });
 
   final ValueListenable<bool> lockedListenable;
   final ValueListenable<bool>? secondaryLockedListenable;
+  final bool keepDragRecognizer;
 
   bool get isLocked =>
       lockedListenable.value || (secondaryLockedListenable?.value ?? false);
@@ -35,13 +37,15 @@ class LockableBouncingScrollPhysics extends BouncingScrollPhysics {
     return LockableBouncingScrollPhysics(
       lockedListenable: lockedListenable,
       secondaryLockedListenable: secondaryLockedListenable,
+      keepDragRecognizer: keepDragRecognizer,
       parent: buildParent(ancestor),
     );
   }
 
   @override
   bool shouldAcceptUserOffset(ScrollMetrics position) {
-    if (isLocked) return false;
+    // Resizing while locked otherwise removes the recognizer until another resize.
+    if (isLocked && !keepDragRecognizer) return false;
     return super.shouldAcceptUserOffset(position);
   }
 
@@ -232,7 +236,19 @@ class DetentPinchMath {
     return limit * (1.0 - math.exp(-overshoot / limit));
   }
 
+  /// `rubberBand` 的解析逆映射，供边界回弹接管与越界 3→2 重锚还原线性基底，
+  /// 避免首次微移时再次经过橡胶阻尼造成反向跳动。
+  static double invRubberBand(double damped, {double limit = rubberBandLimit}) {
+    if (damped <= 0.0 || limit <= 0.0) return 0.0;
+    final double ratio = (damped / limit).clamp(0.0, 0.9999);
+    return -limit * math.log(1.0 - ratio);
+  }
+
   /// 将双指实时距离映射为连续刻度坐标 `z`（含按屏幕尺度归一化的像素位移加权与两端橡胶阻尼）。
+  ///
+  /// - 默认（`directTracking: false`）保持原有时间线映射，确保首页与其他调用方行为 100% 不变；
+  /// - `directTracking: true` 供画册网格使用，消除初段 `0.32..1.0` 起步迟滞与回程粘滞坑，
+  ///   保持全行程路径无关与正反向对称跟手。
   static double computeContinuousIndex({
     required double anchorIndex,
     required double startDistance,
@@ -240,6 +256,7 @@ class DetentPinchMath {
     required int maxIndex,
     double stepLog2 = defaultStepLog2,
     double referenceSpanPx = 180.0,
+    bool directTracking = false,
   }) {
     final double safeStart = math.max(minAnchorDistance, startDistance);
     final double safeCurrent = math.max(12.0, currentDistance);
@@ -249,11 +266,10 @@ class DetentPinchMath {
     final double safeSpan = math.max(120.0, referenceSpanPx);
     final double pixelNorm = safeSpan / 180.0;
 
-    // 物理有效像素位移加权：按屏幕尺度归一化，防止 1280dp 平板大屏指距变化过敏发飘。
     final double pixelDelta = (safeCurrent - safeStart).abs();
-    final double pixelWeight =
-        0.32 + 0.68 * (pixelDelta / (42.0 * pixelNorm)).clamp(0.0, 1.0);
-    // 适度线性像素辅助项：随屏幕跨度归一化，保证手机与平板都能舒适连跨 5 档不突跳。
+    final double pixelWeight = directTracking
+        ? 1.0
+        : 0.32 + 0.68 * (pixelDelta / (42.0 * pixelNorm)).clamp(0.0, 1.0);
     final double linearAssist = ((safeStart - safeCurrent) / safeSpan) * 0.24;
 
     final double deltaDetents =
@@ -288,16 +304,43 @@ class DetentPinchMath {
     return idx;
   }
 
-  /// 松手瞬间基于残余速度矢量决策最终落槽整数档位。
+  /// 松手瞬间基于当前连续刻度、移动速度、方向、已提交档位与邻档距离决策最终落槽整数档位。
   static int resolveReleaseTargetIndex({
     required int committedIndex,
     required double continuousIndex,
     required double velocityDetentsPerSec,
     required int maxIndex,
+    bool preferCommittedBias = false,
   }) {
     if (maxIndex <= 0) return 0;
     if (continuousIndex <= 0.0) return 0;
     if (continuousIndex >= maxIndex) return maxIndex;
+
+    final int safeCommitted = committedIndex.clamp(0, maxIndex);
+    if (preferCommittedBias) {
+      // 低速 (<0.35 档/秒) 视为慢速精确操控，不做惯性前冲；中高速顺势完成切档。
+      final double effectiveVelocity = velocityDetentsPerSec.abs() < 0.35
+          ? 0.0
+          : velocityDetentsPerSec;
+      final double inertiaShift =
+          (effectiveVelocity * 0.095).clamp(-0.42, 0.42);
+      final double projected = continuousIndex + inertiaShift;
+      const double slowSwitchThreshold = 0.54;
+      final double delta = projected - safeCommitted;
+      if (delta >= slowSwitchThreshold && safeCommitted < maxIndex) {
+        return safeCommitted + 1;
+      }
+      if (delta <= -slowSwitchThreshold && safeCommitted > 0) {
+        return safeCommitted - 1;
+      }
+      if ((continuousIndex - safeCommitted).abs() >= slowSwitchThreshold) {
+        return projected.round().clamp(
+          math.max(0, safeCommitted - 1),
+          math.min(maxIndex, safeCommitted + 1),
+        );
+      }
+      return safeCommitted;
+    }
 
     final double inertiaShift = (velocityDetentsPerSec * 0.08).clamp(
       -0.48,
@@ -307,8 +350,8 @@ class DetentPinchMath {
     final int candidate = projected.round().clamp(0, maxIndex);
     // 松手惯性最多再顺滑送入邻近 1 档，避免松手突跳多档。
     return candidate.clamp(
-      math.max(0, committedIndex - 1),
-      math.min(maxIndex, committedIndex + 1),
+      math.max(0, safeCommitted - 1),
+      math.min(maxIndex, safeCommitted + 1),
     );
   }
 
@@ -318,11 +361,40 @@ class DetentPinchMath {
     required List<PinchZoomDetent<T>> detents,
     required int committedIndex,
     required double continuousIndex,
+    double? gridWidth,
+    double spacing = 0,
   }) {
     if (detents.isEmpty) return 1.0;
     final int maxIndex = detents.length - 1;
     final int safeCommitted = committedIndex.clamp(0, maxIndex);
     final double committedCols = detents[safeCommitted].visualColumns;
+
+    // Preserve the painted tile width when the underlying grid changes rows.
+    // The spacing belongs to the grid and is scaled by the same transform.
+    if (gridWidth != null &&
+        gridWidth > (detents.last.visualColumns - 1) * spacing) {
+      if (continuousIndex <= 0.0) {
+        // 最小列数继续放大：克制阻尼（极限约 +5.5%，越接近极限变化越小，无夸张拉伸）。
+        final double normalized =
+            (-continuousIndex / rubberBandLimit).clamp(0.0, 1.0);
+        return 1.0 + 0.055 * normalized;
+      }
+      if (continuousIndex >= maxIndex) {
+        // 最大列数继续缩小：更克制阻尼（极限约 -4.5%，手机与平板均不暴露大面积背景）。
+        final double normalized =
+            ((continuousIndex - maxIndex) / rubberBandLimit).clamp(0.0, 1.0);
+        return 1.0 - 0.045 * normalized;
+      }
+      final int lo = continuousIndex.floor().clamp(0, maxIndex);
+      final int hi = continuousIndex.ceil().clamp(0, maxIndex);
+      final double t = continuousIndex - lo;
+      final double loLog = math.log(detents[lo].visualColumns);
+      final double hiLog = math.log(detents[hi].visualColumns);
+      final double interpCols = math.exp(loLog + (hiLog - loLog) * t);
+      final double base = (gridWidth + spacing) / committedCols - spacing;
+      final double target = (gridWidth + spacing) / interpCols - spacing;
+      if (target > 0) return target / base;
+    }
 
     double interpCols;
     if (continuousIndex <= 0.0) {
@@ -438,9 +510,13 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
     this.soundEnabled = true,
     this.showOpticalDial = true,
     this.dialTopInset = 10.0,
+    this.gridLayout,
     this.stepLog2 = DetentPinchMath.defaultStepLog2,
     this.snapHapticCooldownMs = 42,
     this.dialFadeDelay = const Duration(milliseconds: 550),
+    this.onFirstContact,
+    this.onPinchStart,
+    this.onPinchEnd,
     this.onDetentTransition,
     this.onHapticCue,
     this.onSoundEffect,
@@ -451,12 +527,18 @@ class DetentPinchZoomStage<T> extends StatefulWidget {
   final List<PinchZoomDetent<T>> detents;
   final T activeValue;
   final ValueChanged<T> onDetentChanged;
+  final VoidCallback? onFirstContact;
+  final ValueChanged<Offset>? onPinchStart;
+  final VoidCallback? onPinchEnd;
   final DetentPinchStageBuilder<T> builder;
   final DetentPinchZoomController<T>? controller;
   final bool enabled;
   final bool soundEnabled;
   final bool showOpticalDial;
   final double dialTopInset;
+  /// Grid-only geometry. Other layouts keep the damped optical scale.
+  final ({double spacing, double horizontalInsets, double maxWidth})?
+      gridLayout;
   final double stepLog2;
   final int snapHapticCooldownMs;
   final Duration dialFadeDelay;
@@ -486,6 +568,19 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     stiffness: 420.0,
     damping: 36.0,
   );
+  // 画册网格专用临界阻尼弹簧（零二次回弹、无急停感）。
+  static final SpringDescription _albumSettleSpring =
+      SpringDescription.withDampingRatio(
+        mass: 1.0,
+        stiffness: 360.0,
+        ratio: 1.02,
+      );
+  static final SpringDescription _albumBoundarySpring =
+      SpringDescription.withDampingRatio(
+        mass: 1.0,
+        stiffness: 300.0,
+        ratio: 1.04,
+      );
 
   DetentPinchZoomController<T>? _ownedController;
   DetentPinchZoomController<T> get _controller =>
@@ -497,32 +592,43 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   final ValueNotifier<double> _morphOpacityNotifier = ValueNotifier<double>(
     0.0,
   );
+  final ValueNotifier<bool> _dialAvoidTopNotifier = ValueNotifier<bool>(false);
 
   final Map<int, Offset> _activePointers = <int, Offset>{};
   double _anchorContinuousIndex = 0.0;
   double _pinchStartDistance = 0.0;
   Offset _pinchStartCenter = Offset.zero;
+  Offset _pinchAnchorOffset = Offset.zero;
   Offset _pinchBaseTranslation = Offset.zero;
+  Alignment _pinchAnchorFocal = Alignment.center;
   double _lastContinuousIndex = 0.0;
   int _lastMoveTimeUs = 0;
+  int _lastSignificantMoveTimeUs = 0;
   double _velocityDetentsPerSec = 0.0;
+  final List<({int timeUs, double z})> _velocitySamples =
+      <({int timeUs, double z})>[];
 
-  // 四阶触感武装状态机
+  // 触感武装与防高频连振状态机
   bool _preTensionPositiveArmed = true;
   bool _preTensionNegativeArmed = true;
   bool _boundaryMinArmed = true;
   bool _boundaryMaxArmed = true;
   int _lastSnapHapticMs = -10000;
+  int _lastSnapDirection = 0;
+  int _lastBoundaryHapticMs = -10000;
 
   // 结算弹簧快照与版本令牌
   int _settleToken = 0;
   int _settleTargetIndex = 0;
+  bool _settleNormalizedOnly = false;
   Alignment _settleStartFocal = Alignment.center;
   Offset _settleStartTranslation = Offset.zero;
   double _settleStartContinuous = 0.0;
   Timer? _dialHideTimer;
+  bool _dialHideDeferred = false;
   Timer? _signalSettleTimer;
 
+  bool get _isAlbumGridMode => widget.gridLayout != null;
   int get _maxIndex => widget.detents.length - 1;
 
   bool _detentsDiffer(
@@ -538,6 +644,24 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       }
     }
     return false;
+  }
+
+  double _visualScale({
+    required List<PinchZoomDetent<T>> detents,
+    required int committedIndex,
+    required double continuousIndex,
+  }) {
+    final grid = widget.gridLayout;
+    final width = grid == null ? null : context.size?.width;
+    return DetentPinchMath.computeVisualScale(
+      detents: detents,
+      committedIndex: committedIndex,
+      continuousIndex: continuousIndex,
+      gridWidth: grid == null || width == null
+          ? null
+          : math.min(width, grid.maxWidth) - grid.horizontalInsets,
+      spacing: grid?.spacing ?? 0,
+    );
   }
 
   double _referenceSpanPxForViewport() {
@@ -694,6 +818,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     _signalSettleTimer = null;
     _controller._setScrollLocked(false);
     _morphOpacityNotifier.dispose();
+    _dialAvoidTopNotifier.dispose();
     _settleCtrl
       ..removeListener(_onSettleTick)
       ..dispose();
@@ -732,12 +857,22 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     }
   }
 
-  void _emitSnapHapticAndSound() {
+  void _emitSnapHapticAndSound({int direction = 0}) {
     final now = _nowMs();
-    if (now - _lastSnapHapticMs < widget.snapHapticCooldownMs) {
+    final int elapsed = now - _lastSnapHapticMs;
+    if (elapsed < widget.snapHapticCooldownMs) {
+      return;
+    }
+    // 画册网格临界点来回微抖保护：短时间内方向反转往返抑制高频连振与连响。
+    if (_isAlbumGridMode &&
+        direction != 0 &&
+        _lastSnapDirection != 0 &&
+        direction != _lastSnapDirection &&
+        elapsed < 120) {
       return;
     }
     _lastSnapHapticMs = now;
+    if (direction != 0) _lastSnapDirection = direction;
     _emitHaptic(HapticCue.detentSnap);
     if (widget.soundEnabled) {
       if (widget.onSoundEffect != null) {
@@ -748,10 +883,149 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     }
   }
 
+  void _emitBoundaryHaptic() {
+    final now = _nowMs();
+    if (_isAlbumGridMode && now - _lastBoundaryHapticMs < 160) {
+      return;
+    }
+    _lastBoundaryHapticMs = now;
+    _emitHaptic(HapticCue.boundaryThud);
+  }
+
+  static const double _albumMaxPanX = 44.0;
+  static const double _albumMaxPanY = 56.0;
+
+  static double _softClamp(double value, double maxAbs) {
+    if (maxAbs <= 0.0) return 0.0;
+    final double x = value / maxAbs;
+    // tanh(x) = (e^(2x) - 1) / (e^(2x) + 1)，在 0 处斜率为 1.0，平滑收敛无撞墙感。
+    final double e2x = math.exp((2.0 * x).clamp(-16.0, 16.0));
+    return maxAbs * ((e2x - 1.0) / (e2x + 1.0));
+  }
+
+  /// `_softClamp` 的精确逆映射：`atanh(y / M) * M`，确保重锚与半途接管后
+  /// 零增量不发生二次压缩反跳。
+  static double _invSoftClamp(double clampedValue, double maxAbs) {
+    if (maxAbs <= 0.0) return 0.0;
+    final double u = (clampedValue / maxAbs).clamp(-0.9999, 0.9999);
+    return 0.5 * maxAbs * math.log((1.0 + u) / (1.0 - u));
+  }
+
+  double _unclampedAnchorIndex(double continuousIndex) {
+    if (continuousIndex < 0.0) {
+      return -DetentPinchMath.invRubberBand(-continuousIndex);
+    }
+    if (continuousIndex > _maxIndex) {
+      return _maxIndex +
+          DetentPinchMath.invRubberBand(continuousIndex - _maxIndex);
+    }
+    return continuousIndex;
+  }
+
+  void _resetVelocitySamples(int timeUs, double z) {
+    _velocitySamples
+      ..clear()
+      ..add((timeUs: timeUs, z: z));
+    _lastContinuousIndex = z;
+    _lastMoveTimeUs = timeUs;
+    _lastSignificantMoveTimeUs = 0;
+    _velocityDetentsPerSec = 0.0;
+  }
+
+  void _recordVelocitySample(int timeUs, double z) {
+    final double deltaZ = z - _lastContinuousIndex;
+    if (deltaZ.abs() > 0.002) {
+      _lastSignificantMoveTimeUs = timeUs;
+    }
+    if (_velocitySamples.isNotEmpty && timeUs <= _velocitySamples.last.timeUs) {
+      _velocitySamples[_velocitySamples.length - 1] = (
+        timeUs: _velocitySamples.last.timeUs,
+        z: z,
+      );
+    } else {
+      _velocitySamples.add((timeUs: timeUs, z: z));
+      if (_velocitySamples.length > 12) {
+        _velocitySamples.removeAt(0);
+      }
+    }
+    // 剔除超过 95ms 的陈旧样本。
+    final int cutoffUs = timeUs - 95000;
+    while (_velocitySamples.length > 2 &&
+        _velocitySamples.first.timeUs < cutoffUs) {
+      _velocitySamples.removeAt(0);
+    }
+
+    final int dtUs = timeUs - _lastMoveTimeUs;
+    if (_isAlbumGridMode) {
+      _velocityDetentsPerSec = _estimateWindowVelocity(timeUs);
+    } else if (dtUs > 0) {
+      final double instVel = (deltaZ / dtUs) * 1000000.0;
+      _velocityDetentsPerSec = _velocityDetentsPerSec * 0.52 + instVel * 0.48;
+    }
+    _lastContinuousIndex = z;
+    _lastMoveTimeUs = timeUs;
+  }
+
+  double _estimateWindowVelocity(int referenceTimeUs) {
+    if (_velocitySamples.length < 2) return 0.0;
+    // 若最后一次显著移动距当前/松手已超过停顿窗口，速度自然归零，杜绝停手后陈旧速度误切档。
+    if (_lastSignificantMoveTimeUs > 0 &&
+        referenceTimeUs >= _lastSignificantMoveTimeUs) {
+      final int idleUs = referenceTimeUs - _lastSignificantMoveTimeUs;
+      if (idleUs >= 85000) return 0.0;
+      final double idleFactor = idleUs <= 40000
+          ? 1.0
+          : (1.0 - (idleUs - 40000) / 45000.0).clamp(0.0, 1.0);
+      return _computeRawWindowVelocity() * idleFactor;
+    }
+    return _computeRawWindowVelocity();
+  }
+
+  double _computeRawWindowVelocity() {
+    if (_velocitySamples.length < 2) return 0.0;
+    final first = _velocitySamples.first;
+    final last = _velocitySamples.last;
+    final int spanUs = last.timeUs - first.timeUs;
+    if (spanUs < 4000) return 0.0;
+    final double overallDz = last.z - first.z;
+    final double overallVel = (overallDz / spanUs) * 1000000.0;
+    // 检测末端方向反转（犹豫回撤）：降低惯性权重避免按旧方向误切档。
+    if (_velocitySamples.length >= 3) {
+      final prev = _velocitySamples[_velocitySamples.length - 2];
+      final int tailUs = last.timeUs - prev.timeUs;
+      final double tailDz = last.z - prev.z;
+      if (tailUs >= 4000 &&
+          overallDz.abs() > 0.01 &&
+          tailDz.abs() > 0.012 &&
+          tailDz.sign != overallDz.sign) {
+        final double tailVel = (tailDz / tailUs) * 1000000.0;
+        return (tailVel * 0.45).clamp(-4.0, 4.0);
+      }
+    }
+    return overallVel.clamp(-6.0, 6.0);
+  }
+
+  void _updateDialAvoidTop(Offset globalCenter) {
+    if (!_isAlbumGridMode) {
+      if (_dialAvoidTopNotifier.value) _dialAvoidTopNotifier.value = false;
+      return;
+    }
+    final renderObj = context.findRenderObject();
+    if (renderObj is! RenderBox || !renderObj.hasSize) return;
+    final local = renderObj.globalToLocal(globalCenter);
+    final bool shouldAvoid =
+        renderObj.size.height >= 300.0 &&
+        local.dy < widget.dialTopInset + 104.0;
+    if (_dialAvoidTopNotifier.value != shouldAvoid) {
+      _dialAvoidTopNotifier.value = shouldAvoid;
+    }
+  }
+
   void _showOpticalDial() {
     if (!widget.showOpticalDial) return;
     _dialHideTimer?.cancel();
     _dialHideTimer = null;
+    _dialHideDeferred = false;
     if (AppMotion.reduceMotionOf(context)) {
       _dialVisibilityCtrl.value = 1.0;
     } else if (_dialVisibilityCtrl.status != AnimationStatus.forward &&
@@ -760,11 +1034,18 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     }
   }
 
-  void _scheduleHideOpticalDial() {
+  void _scheduleHideOpticalDial({Duration? delayOverride}) {
     if (!widget.showOpticalDial) return;
     _dialHideTimer?.cancel();
-    _dialHideTimer = Timer(widget.dialFadeDelay, () {
+    _dialHideDeferred = false;
+    _dialHideTimer = Timer(delayOverride ?? widget.dialFadeDelay, () {
+      _dialHideTimer = null;
       if (!mounted || _controller.progress.isPinching) return;
+      // 画册网格归位尚未完成时不提前淡出，待归位完成后再平滑收起；时间线保持原定 550ms 淡出节奏。
+      if (_isAlbumGridMode && _controller.progress.isSettling) {
+        _dialHideDeferred = true;
+        return;
+      }
       if (AppMotion.reduceMotionOf(context)) {
         _dialVisibilityCtrl.value = 0.0;
       } else {
@@ -774,7 +1055,8 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }
 
   void _triggerMorphPulse() {
-    if (AppMotion.reduceMotionOf(context)) return;
+    // Repeated canvas pulses make a continuous album pinch look like flashes.
+    if (widget.gridLayout != null || AppMotion.reduceMotionOf(context)) return;
     _morphPulseCtrl.stop();
     unawaited(_morphPulseCtrl.forward(from: 0.0));
   }
@@ -800,13 +1082,19 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     final local = renderObj.globalToLocal(globalCenter);
     final w = math.max(1.0, renderObj.size.width);
     final h = math.max(1.0, renderObj.size.height);
-    final ax = ((local.dx / w) * 2.0 - 1.0).clamp(-0.85, 0.85);
-    final ay = ((local.dy / h) * 2.0 - 1.0).clamp(-0.85, 0.85);
+    // 画册网格允许边角列与首尾行完整对齐 [-1, 1]，消除边缘焦点偏心。
+    final double limit = _isAlbumGridMode ? 1.0 : 0.85;
+    final ax = ((local.dx / w) * 2.0 - 1.0).clamp(-limit, limit);
+    final ay = ((local.dy / h) * 2.0 - 1.0).clamp(-limit, limit);
     return Alignment(ax, ay);
   }
 
   void _cancelActivePinchImmediate() {
+    if (_controller.progress.isPinching) widget.onPinchEnd?.call();
     _activePointers.clear();
+    _pinchAnchorOffset = Offset.zero;
+    _pinchBaseTranslation = Offset.zero;
+    _settleNormalizedOnly = false;
     _settleToken++;
     _signalSettleTimer?.cancel();
     _signalSettleTimer = null;
@@ -834,7 +1122,11 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }
 
   void _abortPinchFromDidUpdate() {
+    final wasPinching = _controller.progress.isPinching;
     _activePointers.clear();
+    _pinchAnchorOffset = Offset.zero;
+    _pinchBaseTranslation = Offset.zero;
+    _settleNormalizedOnly = false;
     _settleToken++;
     _signalSettleTimer?.cancel();
     _signalSettleTimer = null;
@@ -853,6 +1145,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     // 避免在 didUpdateWidget（build 期间）同步写 ValueNotifier / AnimationController 触发 markNeedsBuild 报错。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (wasPinching) widget.onPinchEnd?.call();
       _controller._setScrollLocked(false);
       _syncControllerToIndex(_resolveIndexForValue(widget.activeValue));
       if (_morphOpacityNotifier.value != 0.0) {
@@ -866,6 +1159,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
 
   void _handlePointerDown(PointerDownEvent event) {
     if (!widget.enabled) return;
+    if (_activePointers.isEmpty) widget.onFirstContact?.call();
     _activePointers[event.pointer] = event.position;
 
     if (_activePointers.length >= 2) {
@@ -878,6 +1172,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       _signalSettleTimer = null;
       // 若正在弹簧回位半途，立即递增令牌打断并无缝续接当前位移与进度！
       _settleToken++;
+      _settleNormalizedOnly = false;
       if (_settleCtrl.isAnimating) {
         _settleCtrl.stop();
       }
@@ -889,44 +1184,95 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       final bool reduceMotion = AppMotion.reduceMotionOf(context);
       final int safeCommitted = prev.committedIndex.clamp(0, _maxIndex);
 
+      widget.onPinchStart?.call(center);
       _pinchStartDistance = math.max(DetentPinchMath.minAnchorDistance, dist);
       _pinchStartCenter = center;
-      _pinchBaseTranslation = (resumingFromSettle && !reduceMotion)
-          ? prev.focalTranslation
-          : Offset.zero;
-      _anchorContinuousIndex = resumingFromSettle
+      final double initialContinuousIndex = resumingFromSettle
           ? prev.continuousIndex
           : safeCommitted.toDouble();
-      _lastContinuousIndex = _anchorContinuousIndex;
-      _lastMoveTimeUs = event.timeStamp.inMicroseconds;
-      _velocityDetentsPerSec = 0.0;
-      _preTensionPositiveArmed = true;
-      _preTensionNegativeArmed = true;
-      _boundaryMinArmed =
-          prev.continuousIndex > -DetentPinchMath.boundaryThudThreshold;
-      _boundaryMaxArmed =
-          prev.continuousIndex <
-          _maxIndex + DetentPinchMath.boundaryThudThreshold;
-
-      final focalAlign = _focalAlignmentFor(center);
+      _anchorContinuousIndex = resumingFromSettle && _isAlbumGridMode
+          ? _unclampedAnchorIndex(initialContinuousIndex)
+          : initialContinuousIndex;
+      Alignment focalAlign = _focalAlignmentFor(center);
       final List<PinchZoomDetent<T>> activeDetents =
           List<PinchZoomDetent<T>>.unmodifiable(widget.detents);
+      final double initialScale = reduceMotion
+          ? 1.0
+          : _visualScale(
+              detents: activeDetents,
+              committedIndex: safeCommitted,
+              continuousIndex: initialContinuousIndex,
+            );
+      Offset initialDisplayTranslation = Offset.zero;
+      if (resumingFromSettle && !reduceMotion) {
+        if (_isAlbumGridMode) {
+          // 归位半途接管：反解第二次落点在未缩放布局坐标系中的精确内容坐标 contentPx，
+          // 令新锚点对齐 contentPx、新平移补偿为 localCenter - contentPx：
+          // 1) 接管瞬间矩阵与旧矩阵严格恒等（全屏 0 跳变，绝不截断）；
+          // 2) 后续继续缩放或反向换列（scale 突变）时，新落点始终锁定在 localCenter（0 跳变）；
+          // 3) 将接管补偿存入 _pinchAnchorOffset，后续本轮新增拖动从 Offset.zero 单独限幅。
+          final renderObj = context.findRenderObject();
+          if (renderObj is RenderBox &&
+              renderObj.hasSize &&
+              initialScale.abs() > 1e-4) {
+            final Size size = renderObj.size;
+            final Offset localCenter = renderObj.globalToLocal(center);
+            final Offset oldFocalPx = prev.focalAlignment.alongSize(size);
+            final Offset contentPx =
+                (localCenter -
+                    oldFocalPx * (1.0 - initialScale) -
+                    prev.focalTranslation) /
+                initialScale;
+            final double w = math.max(1.0, size.width);
+            final double h = math.max(1.0, size.height);
+            focalAlign = Alignment(
+              (contentPx.dx / w) * 2.0 - 1.0,
+              (contentPx.dy / h) * 2.0 - 1.0,
+            );
+            initialDisplayTranslation = localCenter - contentPx;
+          } else {
+            initialDisplayTranslation = prev.focalTranslation;
+          }
+          _pinchAnchorOffset = initialDisplayTranslation;
+          _pinchBaseTranslation = Offset.zero;
+        } else {
+          _pinchAnchorOffset = Offset.zero;
+          initialDisplayTranslation = prev.focalTranslation;
+          _pinchBaseTranslation = prev.focalTranslation;
+        }
+      } else {
+        _pinchAnchorOffset = Offset.zero;
+        _pinchBaseTranslation = Offset.zero;
+      }
+      _pinchAnchorFocal = focalAlign;
+      _resetVelocitySamples(
+        event.timeStamp.inMicroseconds,
+        initialContinuousIndex,
+      );
+      _lastSnapDirection = 0;
+      _preTensionPositiveArmed = true;
+      _preTensionNegativeArmed = true;
+      final double boundaryThreshold = _isAlbumGridMode
+          ? 0.14
+          : DetentPinchMath.boundaryThudThreshold;
+      _boundaryMinArmed = prev.continuousIndex > -boundaryThreshold;
+      _boundaryMaxArmed = prev.continuousIndex < _maxIndex + boundaryThreshold;
+      _updateDialAvoidTop(center);
+
       _controller._setProgress(
         prev.copyWith(
           detents: activeDetents,
           committedIndex: safeCommitted,
           isPinching: true,
           isSettling: false,
-          continuousIndex: _anchorContinuousIndex,
+          continuousIndex: initialContinuousIndex,
           focalAlignment: focalAlign,
-          focalTranslation: _pinchBaseTranslation,
-          visualScale: reduceMotion
-              ? 1.0
-              : DetentPinchMath.computeVisualScale(
-                  detents: activeDetents,
-                  committedIndex: safeCommitted,
-                  continuousIndex: _anchorContinuousIndex,
-                ),
+          focalTranslation: initialDisplayTranslation,
+          visualScale: initialScale,
+          boundaryTension: DetentPinchMath.computeBoundaryTension(
+            continuousIndex: initialContinuousIndex,
+            maxIndex: _maxIndex,
+          ),
         ),
       );
       _showOpticalDial();
@@ -969,6 +1315,9 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
   }) {
     _signalSettleTimer?.cancel();
     _settleToken++;
+    _settleNormalizedOnly = false;
+    _pinchAnchorOffset = Offset.zero;
+    _pinchBaseTranslation = Offset.zero;
     if (_settleCtrl.isAnimating) {
       _settleCtrl.stop();
     }
@@ -1005,7 +1354,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final double scale = reduceMotion
         ? 1.0
-        : DetentPinchMath.computeVisualScale(
+        : _visualScale(
             detents: activeDetents,
             committedIndex: committed,
             continuousIndex: nextContinuous,
@@ -1103,100 +1452,122 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       maxIndex: _maxIndex,
       stepLog2: widget.stepLog2,
       referenceSpanPx: _referenceSpanPxForViewport(),
+      directTracking: _isAlbumGridMode,
     );
 
     // 计算平滑残余速度矢量（档 / 秒）
     final int nowUs = event.timeStamp.inMicroseconds;
-    final int dtUs = nowUs - _lastMoveTimeUs;
-    if (dtUs > 0) {
-      final double instVel =
-          ((nextContinuous - _lastContinuousIndex) / dtUs) * 1000000.0;
-      _velocityDetentsPerSec = _velocityDetentsPerSec * 0.52 + instVel * 0.48;
-    }
-    _lastContinuousIndex = nextContinuous;
-    _lastMoveTimeUs = nowUs;
+    _recordVelocitySample(nowUs, nextContinuous);
 
     int committed = current.committedIndex.clamp(0, _maxIndex);
 
-    // 1) 四阶触感 · 第一阶：55% 跨档张力峰蓄力微阻
-    final double localDelta = nextContinuous - committed;
-    if (committed < _maxIndex) {
-      if (_preTensionPositiveArmed &&
-          localDelta >= DetentPinchMath.preDetentTensionThreshold &&
-          localDelta < 0.5 + DetentPinchMath.hysteresisHalfBand) {
-        _preTensionPositiveArmed = false;
-        _emitHaptic(HapticCue.preDetentTension);
-      } else if (!_preTensionPositiveArmed &&
-          localDelta < DetentPinchMath.preDetentRearmThreshold) {
-        _preTensionPositiveArmed = true;
+    // 1) 四阶触感 · 第一阶：画册网格关闭未跨档预振动以消除机械感；时间线保持原四阶触感。
+    if (!_isAlbumGridMode) {
+      final double localDelta = nextContinuous - committed;
+      if (committed < _maxIndex) {
+        if (_preTensionPositiveArmed &&
+            localDelta >= DetentPinchMath.preDetentTensionThreshold &&
+            localDelta < 0.5 + DetentPinchMath.hysteresisHalfBand) {
+          _preTensionPositiveArmed = false;
+          _emitHaptic(HapticCue.preDetentTension);
+        } else if (!_preTensionPositiveArmed &&
+            localDelta < DetentPinchMath.preDetentRearmThreshold) {
+          _preTensionPositiveArmed = true;
+        }
       }
-    }
-    if (committed > 0) {
-      if (_preTensionNegativeArmed &&
-          localDelta <= -DetentPinchMath.preDetentTensionThreshold &&
-          localDelta > -(0.5 + DetentPinchMath.hysteresisHalfBand)) {
-        _preTensionNegativeArmed = false;
-        _emitHaptic(HapticCue.preDetentTension);
-      } else if (!_preTensionNegativeArmed &&
-          localDelta > -DetentPinchMath.preDetentRearmThreshold) {
-        _preTensionNegativeArmed = true;
+      if (committed > 0) {
+        if (_preTensionNegativeArmed &&
+            localDelta <= -DetentPinchMath.preDetentTensionThreshold &&
+            localDelta > -(0.5 + DetentPinchMath.hysteresisHalfBand)) {
+          _preTensionNegativeArmed = false;
+          _emitHaptic(HapticCue.preDetentTension);
+        } else if (!_preTensionNegativeArmed &&
+            localDelta > -DetentPinchMath.preDetentRearmThreshold) {
+          _preTensionNegativeArmed = true;
+        }
       }
     }
 
-    // 2) 四阶触感 · 第二/三阶：双向迟滞精准越槛落槽 + 42ms 防黏连棘轮 + 可选微声效
+    // 2) 双向迟滞精准越槛落槽 + 防黏连棘轮 + 可选微声效
     final int resolvedCommitted = DetentPinchMath.resolveCommittedIndex(
       currentCommitted: committed,
       continuousIndex: nextContinuous,
       maxIndex: _maxIndex,
     ).clamp(0, _maxIndex);
-    final Alignment focalAlign = _focalAlignmentFor(center);
+    // 画册网格保持固定缩放锚点以彻底消除平移反向漂移与跨档跳变；时间线沿用实时焦点对齐。
+    final Alignment focalAlign = _isAlbumGridMode
+        ? _pinchAnchorFocal
+        : _focalAlignmentFor(center);
     final bool didSwitchDetent = resolvedCommitted != committed;
     if (didSwitchDetent) {
+      final int switchDir = (resolvedCommitted - committed).sign;
       final T prevValue = widget.detents[committed].value;
       committed = resolvedCommitted;
       _preTensionPositiveArmed = true;
       _preTensionNegativeArmed = true;
-      _emitSnapHapticAndSound();
+      _emitSnapHapticAndSound(direction: switchDir);
       _triggerMorphPulse();
       final T nextValue = widget.detents[committed].value;
       widget.onDetentTransition?.call(prevValue, nextValue, focalAlign);
       widget.onDetentChanged(nextValue);
     }
 
-    // 3) 四阶触感 · 第四阶：两端非线性橡胶阻力峰柔撞
-    if (nextContinuous <= -DetentPinchMath.boundaryThudThreshold) {
+    // 3) 两端非线性橡胶阻力峰柔撞（与普通换档触感区分，且带回退重武装与冷却防连振）
+    final double boundaryThreshold = _isAlbumGridMode
+        ? 0.14
+        : DetentPinchMath.boundaryThudThreshold;
+    final double boundaryRearm = _isAlbumGridMode ? 0.03 : 0.04;
+    if (nextContinuous <= -boundaryThreshold) {
       if (_boundaryMinArmed) {
         _boundaryMinArmed = false;
-        _emitHaptic(HapticCue.boundaryThud);
+        _emitBoundaryHaptic();
       }
-    } else if (nextContinuous > -0.04) {
+    } else if (nextContinuous > -boundaryRearm) {
       _boundaryMinArmed = true;
     }
-    if (nextContinuous >= _maxIndex + DetentPinchMath.boundaryThudThreshold) {
+    if (nextContinuous >= _maxIndex + boundaryThreshold) {
       if (_boundaryMaxArmed) {
         _boundaryMaxArmed = false;
-        _emitHaptic(HapticCue.boundaryThud);
+        _emitBoundaryHaptic();
       }
-    } else if (nextContinuous < _maxIndex + 0.04) {
+    } else if (nextContinuous < _maxIndex + boundaryRearm) {
       _boundaryMaxArmed = true;
     }
 
     final bool reduceMotion = AppMotion.reduceMotionOf(context);
     final double scale = reduceMotion
         ? 1.0
-        : DetentPinchMath.computeVisualScale(
+        : _visualScale(
             detents: widget.detents,
             committedIndex: committed,
             continuousIndex: nextContinuous,
           );
-    // 伴随双指中心偏移的克制跟手平移（锚定手下照片不漂移）
+    // 伴随双指中心偏移的跟手平移：画册使用软限幅正向跟手（跨档 0 跳变），时间线保持原 24% 限幅。
     final Offset rawDrift = center - _pinchStartCenter;
     final Offset focalTrans = reduceMotion
         ? Offset.zero
-        : Offset(
-            (_pinchBaseTranslation.dx + rawDrift.dx * 0.24).clamp(-26.0, 26.0),
-            (_pinchBaseTranslation.dy + rawDrift.dy * 0.24).clamp(-26.0, 26.0),
-          );
+        : (_isAlbumGridMode
+              ? _pinchAnchorOffset +
+                    Offset(
+                      _softClamp(
+                        _pinchBaseTranslation.dx + rawDrift.dx * 0.62,
+                        _albumMaxPanX,
+                      ),
+                      _softClamp(
+                        _pinchBaseTranslation.dy + rawDrift.dy * 0.68,
+                        _albumMaxPanY,
+                      ),
+                    )
+              : Offset(
+                  (_pinchBaseTranslation.dx + rawDrift.dx * 0.24).clamp(
+                    -26.0,
+                    26.0,
+                  ),
+                  (_pinchBaseTranslation.dy + rawDrift.dy * 0.24).clamp(
+                    -26.0,
+                    26.0,
+                  ),
+                ));
     final double tension = DetentPinchMath.computeBoundaryTension(
       continuousIndex: nextContinuous,
       maxIndex: _maxIndex,
@@ -1224,26 +1595,41 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     _activePointers.remove(pointerId);
     if (_activePointers.length > 2) return;
     if (_activePointers.length == 2) {
-      // 3+ 指介入后抬起至剩余 2 指：以剩余两指实时距离与中点无缝重锚，彻底消除下一帧跳档。
+      // 3+ 指介入后抬起至剩余 2 指：保持当前缩放锚点与平移基准，仅重锚距离与中心，零跳变续接。
       final pts = _activePointers.values.toList(growable: false);
       final dist = (pts[0] - pts[1]).distance;
       final center = (pts[0] + pts[1]) * 0.5;
       final current = _controller.progress;
       _pinchStartDistance = math.max(DetentPinchMath.minAnchorDistance, dist);
       _pinchStartCenter = center;
-      _pinchBaseTranslation = current.focalTranslation;
-      _anchorContinuousIndex = current.continuousIndex;
-      _lastContinuousIndex = current.continuousIndex;
-      if (timeStampUs != null) {
-        _lastMoveTimeUs = timeStampUs;
+      // 仅对本轮新增拖动分量反解线性基底，完整保留换区接管的 _pinchAnchorOffset，
+      // 避免重锚后再次经过 _softClamp 造成反跳或截断。
+      if (_isAlbumGridMode) {
+        final Offset currentDrag =
+            current.focalTranslation - _pinchAnchorOffset;
+        _pinchBaseTranslation = Offset(
+          _invSoftClamp(currentDrag.dx, _albumMaxPanX),
+          _invSoftClamp(currentDrag.dy, _albumMaxPanY),
+        );
+      } else {
+        _pinchBaseTranslation = current.focalTranslation;
       }
-      _velocityDetentsPerSec = 0.0;
+      _pinchAnchorFocal = current.focalAlignment;
+      _anchorContinuousIndex = _isAlbumGridMode
+          ? _unclampedAnchorIndex(current.continuousIndex)
+          : current.continuousIndex;
+      _resetVelocitySamples(
+        timeStampUs ?? _lastMoveTimeUs,
+        current.continuousIndex,
+      );
       if (!current.isPinching) {
         _controller._setProgress(
           current.copyWith(
             isPinching: true,
             isSettling: false,
-            focalAlignment: _focalAlignmentFor(center),
+            focalAlignment: _isAlbumGridMode
+                ? _pinchAnchorFocal
+                : _focalAlignmentFor(center),
           ),
         );
         _showOpticalDial();
@@ -1260,6 +1646,11 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     }
 
     final int safeCommitted = current.committedIndex.clamp(0, _maxIndex);
+    final double effectiveReleaseVel = isCancel
+        ? 0.0
+        : (_isAlbumGridMode
+              ? _estimateWindowVelocity(timeStampUs ?? _lastMoveTimeUs)
+              : _velocityDetentsPerSec);
 
     // PointerCancel 强制回正到当前已提交档位，绝不借残余速度误切档；正常松手由物理速度矢量决策落槽。
     final int targetIdx = isCancel
@@ -1267,14 +1658,16 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
         : DetentPinchMath.resolveReleaseTargetIndex(
             committedIndex: safeCommitted,
             continuousIndex: current.continuousIndex,
-            velocityDetentsPerSec: _velocityDetentsPerSec,
+            velocityDetentsPerSec: effectiveReleaseVel,
             maxIndex: _maxIndex,
+            preferCommittedBias: _isAlbumGridMode,
           ).clamp(0, _maxIndex);
 
     if (!isCancel && targetIdx != safeCommitted) {
+      final int switchDir = (targetIdx - safeCommitted).sign;
       final T prevValue = widget.detents[safeCommitted].value;
       final T nextValue = widget.detents[targetIdx].value;
-      _emitSnapHapticAndSound();
+      _emitSnapHapticAndSound(direction: switchDir);
       _triggerMorphPulse();
       widget.onDetentTransition?.call(
         prevValue,
@@ -1284,7 +1677,8 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
       widget.onDetentChanged(nextValue);
     }
 
-    // 仅当全部手指离开时立即解锁滚屏，否则保持锁定直至最后一指抬起或结算完成。
+    widget.onPinchEnd?.call();
+    // 仅当全部手指离开时立即解锁滚屏，否则保持锁定直至最后一指抬起。
     if (_activePointers.isEmpty) {
       _controller._setScrollLocked(false);
     }
@@ -1312,17 +1706,58 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     );
 
     _settleCtrl.value = current.continuousIndex;
-    // 松手即按 550ms 倒计时淡出光学刻度浮标（若期间再次双指触屏则自动取消）
+    // 松手即启动浮标倒计时，若到期时尚在归位则由归位完成回调接力优雅收起。
     _scheduleHideOpticalDial();
-    final double releaseVelocity = isCancel
-        ? 0.0
-        : _velocityDetentsPerSec.clamp(-6.0, 6.0);
-    final simulation = SpringSimulation(
-      _settleSpring,
-      current.continuousIndex,
-      targetIdx.toDouble(),
-      releaseVelocity,
-    );
+    final bool isBoundaryRebound =
+        current.continuousIndex < 0.0 || current.continuousIndex > _maxIndex;
+    double releaseVelocity;
+    if (isCancel) {
+      releaseVelocity = 0.0;
+    } else if (_isAlbumGridMode) {
+      final double remainingDist =
+          (targetIdx.toDouble() - current.continuousIndex).abs();
+      final double settleDir = (targetIdx.toDouble() - current.continuousIndex)
+          .sign;
+      // 基于临界/过阻尼弹簧较小衰减特征根约束相对剩余距离的最大初速度：
+      // 数学保证 |v0| <= 0.9 * r1 * d 时任意快速松手均严格单调收敛、零过冲回弹。
+      final double maxNoOvershootVel =
+          (isBoundaryRebound ? 11.5 : 13.5) * remainingDist;
+      final double velCap = math.min(
+        isBoundaryRebound ? 2.5 : 4.5,
+        maxNoOvershootVel,
+      );
+      if (effectiveReleaseVel * settleDir > 0.0) {
+        releaseVelocity = effectiveReleaseVel.clamp(-velCap, velCap);
+      } else {
+        // 反向或越界外向初速度归零：让弹簧立即单调平稳收口。
+        releaseVelocity = 0.0;
+      }
+    } else {
+      releaseVelocity = effectiveReleaseVel.clamp(-6.0, 6.0);
+    }
+
+    final SpringDescription spring = _isAlbumGridMode
+        ? (isBoundaryRebound ? _albumBoundarySpring : _albumSettleSpring)
+        : _settleSpring;
+    final double settleSpan = (targetIdx.toDouble() - current.continuousIndex)
+        .abs();
+    final bool useNormalizedSettle =
+        _isAlbumGridMode &&
+        settleSpan < 0.04 &&
+        current.focalTranslation.distance >= 0.5;
+    _settleNormalizedOnly = useNormalizedSettle;
+    final SpringSimulation simulation;
+    if (useNormalizedSettle) {
+      _settleCtrl.value = 0.0;
+      simulation = SpringSimulation(spring, 0.0, 1.0, 0.0);
+    } else {
+      simulation = SpringSimulation(
+        spring,
+        current.continuousIndex,
+        targetIdx.toDouble(),
+        releaseVelocity,
+      );
+    }
     final int token = ++_settleToken;
     unawaited(
       _settleCtrl.animateWith(simulation).whenComplete(() {
@@ -1331,8 +1766,16 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
             _controller.progress.isPinching) {
           return;
         }
-        _controller._setScrollLocked(false);
+        if (_activePointers.isEmpty) {
+          _controller._setScrollLocked(false);
+        }
         _syncControllerToIndex(_settleTargetIndex, force: true);
+        if (_dialHideDeferred && _dialVisibilityCtrl.value > 0.0) {
+          _dialHideDeferred = false;
+          _scheduleHideOpticalDial(
+            delayOverride: const Duration(milliseconds: 220),
+          );
+        }
       }),
     );
   }
@@ -1343,23 +1786,29 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     if (!current.isSettling) return;
 
     final int safeTarget = _settleTargetIndex.clamp(0, _maxIndex);
-    final double z = _settleCtrl.value;
-    final double totalDist = (_settleStartContinuous - safeTarget).abs();
-    final double remaining = (z - safeTarget).abs();
-    final double t = totalDist < 0.001
-        ? 1.0
-        : (1.0 - (remaining / totalDist)).clamp(0.0, 1.0);
+    final double z;
+    final double t;
+    if (_settleNormalizedOnly) {
+      t = _settleCtrl.value.clamp(0.0, 1.0);
+      z = _settleStartContinuous + (safeTarget - _settleStartContinuous) * t;
+    } else {
+      z = _settleCtrl.value;
+      final double totalDist = (_settleStartContinuous - safeTarget).abs();
+      final double remaining = (z - safeTarget).abs();
+      t = totalDist < 0.001
+          ? 1.0
+          : (1.0 - (remaining / totalDist)).clamp(0.0, 1.0);
+    }
 
-    final double scale = DetentPinchMath.computeVisualScale(
+    final double scale = _visualScale(
       detents: widget.detents,
       committedIndex: safeTarget,
       continuousIndex: z,
     );
-    final Alignment focal = Alignment.lerp(
-      _settleStartFocal,
-      Alignment.center,
-      t,
-    )!;
+    // 画册模式归位时保持缩放焦点不变（随着 scale -> 1.0 自然归零），彻底消除非中心焦点甩尾。
+    final Alignment focal = _isAlbumGridMode
+        ? _settleStartFocal
+        : Alignment.lerp(_settleStartFocal, Alignment.center, t)!;
     final Offset trans = Offset.lerp(
       _settleStartTranslation,
       Offset.zero,
@@ -1425,6 +1874,8 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
           ValueListenableBuilder<PinchZoomProgress<T>>(
             valueListenable: _controller.progressListenable,
             builder: (context, progress, staticChild) {
+              // Album grids transform their own sliver below the pinned controls.
+              if (widget.gridLayout != null) return staticChild!;
               return Transform(
                 alignment: progress.focalAlignment,
                 transform: _buildTransformMatrix(progress),
@@ -1447,33 +1898,56 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
               ),
             ),
           ),
-          // 顶部极净纯色光学刻度浮标（双指显影，停止缩放 550ms 淡出，FadeTransition 硬件合成复用子树）
+          // 顶部极净纯色光学刻度浮标（双指显影，顶部焦点自动底部避让防遮挡，柔和缓动淡入淡出）
           if (widget.showOpticalDial)
-            Positioned(
-              top: widget.dialTopInset,
-              left: 16,
-              right: 16,
+            Positioned.fill(
               child: IgnorePointer(
-                child: Align(
-                  alignment: Alignment.topCenter,
+                child: ValueListenableBuilder<bool>(
+                  valueListenable: _dialAvoidTopNotifier,
+                  builder: (context, avoidTop, dialAnimated) {
+                    final double bottomInset =
+                        MediaQuery.paddingOf(context).bottom + 24.0;
+                    return Padding(
+                      padding: EdgeInsets.only(
+                        top: avoidTop ? 0.0 : widget.dialTopInset,
+                        bottom: avoidTop ? bottomInset : 0.0,
+                        left: 16.0,
+                        right: 16.0,
+                      ),
+                      child: Align(
+                        alignment: avoidTop
+                            ? Alignment.bottomCenter
+                            : Alignment.topCenter,
+                        child: dialAnimated,
+                      ),
+                    );
+                  },
                   child: AnimatedBuilder(
                     animation: _dialVisibilityCtrl,
                     child: _OpticalDetentDialPill<T>(
+                      highlightCommitted: widget.gridLayout != null,
                       key: const Key('detent_pinch_dial_overlay'),
                       theme: widget.theme,
                       progressListenable: _controller.progressListenable,
                     ),
                     builder: (context, dialChild) {
-                      final double vis = _dialVisibilityCtrl.value;
+                      final double rawVis = _dialVisibilityCtrl.value;
                       final bool activeForward =
                           _dialVisibilityCtrl.status == AnimationStatus.forward;
-                      if (vis <= 0.004 && !activeForward) {
+                      if (rawVis <= 0.004 && !activeForward) {
                         return const SizedBox.shrink();
                       }
-                      return FadeTransition(
-                        opacity: _dialVisibilityCtrl,
+                      final double easedVis =
+                          _dialVisibilityCtrl.status == AnimationStatus.reverse
+                          ? Curves.easeInCubic.transform(rawVis)
+                          : Curves.easeOutCubic.transform(rawVis);
+                      final double slideDir = _dialAvoidTopNotifier.value
+                          ? 1.0
+                          : -1.0;
+                      return Opacity(
+                        opacity: easedVis.clamp(0.0, 1.0),
                         child: Transform.translate(
-                          offset: Offset(0, (1.0 - vis) * -6.0),
+                          offset: Offset(0, (1.0 - easedVis) * 5.0 * slideDir),
                           child: dialChild,
                         ),
                       );
@@ -1499,7 +1973,10 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
 /// 顶部极净纯色光学变焦刻度浮标：
 /// 第一排呈现有序档位序列（当前高亮档随连续进度平滑过渡），下方为精密微移刻度尺。
 class _OpticalDetentDialPill<T> extends StatelessWidget {
+  final bool highlightCommitted;
+
   const _OpticalDetentDialPill({
+    required this.highlightCommitted,
     super.key,
     required this.theme,
     required this.progressListenable,
@@ -1559,10 +2036,9 @@ class _OpticalDetentDialPill<T> extends StatelessWidget {
                             ),
                           _buildDetentLabel(
                             detents[i].label,
-                            highlight: (1.0 - (continuous - i).abs()).clamp(
-                              0.0,
-                              1.0,
-                            ),
+                            highlight: highlightCommitted
+                                ? (i == progress.committedIndex ? 1.0 : 0.0)
+                                : (1.0 - (continuous - i).abs()).clamp(0.0, 1.0),
                             textScaler: labelTextScaler,
                           ),
                         ],
@@ -1577,6 +2053,7 @@ class _OpticalDetentDialPill<T> extends StatelessWidget {
                       painter: _OpticalVernierScalePainter(
                         continuousIndex: continuous,
                         maxIndex: math.max(1, detents.length - 1),
+                        boundaryTension: progress.boundaryTension,
                         tickColor: theme.textSecondary.withValues(alpha: 0.42),
                         majorTickColor: theme.textPrimary.withValues(
                           alpha: 0.72,
@@ -1644,6 +2121,7 @@ class _OpticalVernierScalePainter extends CustomPainter {
   const _OpticalVernierScalePainter({
     required this.continuousIndex,
     required this.maxIndex,
+    required this.boundaryTension,
     required this.tickColor,
     required this.majorTickColor,
     required this.needleColor,
@@ -1651,6 +2129,7 @@ class _OpticalVernierScalePainter extends CustomPainter {
 
   final double continuousIndex;
   final int maxIndex;
+  final double boundaryTension;
   final Color tickColor;
   final Color majorTickColor;
   final Color needleColor;
@@ -1693,13 +2172,18 @@ class _OpticalVernierScalePainter extends CustomPainter {
       canvas.drawLine(Offset(x, bottom - h), Offset(x, bottom - 0.5), paint);
     }
 
-    // 两侧超范围微量微移点，提示橡胶阻尼弹性余量（复用 minorPaint）
-    if (continuousIndex < 0.0 || continuousIndex > maxIndex) {
-      final double edgeX = continuousIndex < 0.0 ? 8.0 : size.width - 8.0;
+    // 两侧超范围微量微移点，随越界张力平滑渐显，避免 0/1 突兀闪现（复用 minorPaint）
+    final double absTension = boundaryTension.abs().clamp(0.0, 1.0);
+    if (absTension > 0.02) {
+      final double edgeX = boundaryTension < 0.0 ? 8.0 : size.width - 8.0;
       minorPaint
         ..style = PaintingStyle.fill
-        ..color = needleColor.withValues(alpha: 0.72);
-      canvas.drawCircle(Offset(edgeX, bottom - 4.0), 1.5, minorPaint);
+        ..color = needleColor.withValues(alpha: 0.18 + 0.58 * absTension);
+      canvas.drawCircle(
+        Offset(edgeX, bottom - 4.0),
+        1.1 + 0.6 * absTension,
+        minorPaint,
+      );
     }
 
     // 中央固定光学指针（高精密主题色竖针，复用 majorPaint）
@@ -1718,6 +2202,7 @@ class _OpticalVernierScalePainter extends CustomPainter {
   bool shouldRepaint(covariant _OpticalVernierScalePainter oldDelegate) {
     return (oldDelegate.continuousIndex - continuousIndex).abs() > 0.001 ||
         oldDelegate.maxIndex != maxIndex ||
+        (oldDelegate.boundaryTension - boundaryTension).abs() > 0.01 ||
         oldDelegate.tickColor != tickColor ||
         oldDelegate.majorTickColor != majorTickColor ||
         oldDelegate.needleColor != needleColor;
