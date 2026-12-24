@@ -219,6 +219,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       CouplePresencePillController();
   final ValueNotifier<int> _albumsScrollToTopSignal = ValueNotifier<int>(0);
   final ValueNotifier<int> _momentsScrollToTopSignal = ValueNotifier<int>(0);
+  final ValueNotifier<int> _timelineScrollToTopSignal = ValueNotifier<int>(0);
   final ScrollController _timelineScrollController = ScrollController();
 
   HomeTab _activeTab = HomeTab.albums;
@@ -722,20 +723,7 @@ class _HomeShellPageState extends State<HomeShellPage>
       case HomeTab.moments:
         _momentsScrollToTopSignal.value += 1;
       case HomeTab.timeline:
-        if (_timelineScrollController.hasClients &&
-            _timelineScrollController.offset > 1.0) {
-          if (AppMotion.reduceMotionOf(context)) {
-            _timelineScrollController.jumpTo(0.0);
-          } else {
-            unawaited(
-              _timelineScrollController.animateTo(
-                0.0,
-                duration: AppMotion.cardSwap,
-                curve: AppMotion.swapCurve,
-              ),
-            );
-          }
-        }
+        _timelineScrollToTopSignal.value += 1;
     }
   }
 
@@ -961,6 +949,7 @@ class _HomeShellPageState extends State<HomeShellPage>
     }
     _albumsScrollToTopSignal.dispose();
     _momentsScrollToTopSignal.dispose();
+    _timelineScrollToTopSignal.dispose();
     _timelineScrollController.dispose();
     _categoryPageValue.dispose();
     _gridColumnsNotifier.dispose();

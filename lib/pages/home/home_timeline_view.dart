@@ -159,6 +159,7 @@ class HomeTimelineView extends StatefulWidget {
   const HomeTimelineView({
     super.key,
     this.scrollController,
+    this.scrollToTopSignal,
     required this.theme,
     required this.interactionStore,
     required this.filteredEntries,
@@ -190,6 +191,7 @@ class HomeTimelineView extends StatefulWidget {
   });
 
   final ScrollController? scrollController;
+  final ValueListenable<int>? scrollToTopSignal;
   final AdaptivePhotoTheme theme;
   final MemoryInteractionStore interactionStore;
   final List<LibraryPhotoEntry> filteredEntries;
@@ -259,6 +261,8 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
 
   int? _programmaticTargetPage;
   int _programmaticAnimToken = 0;
+  bool _isUserDragging = false;
+  late final TimelineFilter _externalControllerFilter;
   double _lastVerticalPixels = 0.0;
   int _lastScrollUpdateMs = 0;
   final ValueNotifier<bool> _scrubMicroTierNotifier = ValueNotifier<bool>(false);
@@ -318,9 +322,11 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
       initialIndex: initialDetent.index,
     );
     final initialIdx = _indexOfFilter(widget.timelineFilter);
+    _externalControllerFilter = widget.timelineFilter;
     _filterPageCtrl = PageController(initialPage: initialIdx);
     _filterPageValue = ValueNotifier<double>(initialIdx.toDouble());
     _filterPageCtrl.addListener(_onFilterPageScroll);
+    widget.scrollToTopSignal?.addListener(_onScrollToTopRequested);
     PhotoWarmupService.scrollVelocityTierListenable.addListener(
       _onTimelineScrollVelocityChanged,
     );
@@ -351,6 +357,10 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
   @override
   void didUpdateWidget(covariant HomeTimelineView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.scrollToTopSignal, widget.scrollToTopSignal)) {
+      oldWidget.scrollToTopSignal?.removeListener(_onScrollToTopRequested);
+      widget.scrollToTopSignal?.addListener(_onScrollToTopRequested);
+    }
     if (oldWidget.gridColumns != widget.gridColumns) {
       final spec = AppWindowSpec.of(context);
       final options = spec.timelineDayColumnOptions;
@@ -436,6 +446,7 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
 
   @override
   void dispose() {
+    widget.scrollToTopSignal?.removeListener(_onScrollToTopRequested);
     _scrubRecoverTimer?.cancel();
     _scrubRecoverTimer = null;
     _scrubPrebuildTimer?.cancel();
@@ -461,8 +472,28 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     super.dispose();
   }
 
+  void _onScrollToTopRequested() {
+    if (!mounted) return;
+    final ctrl = _dayScrollControllerFor(widget.timelineFilter);
+    if (!ctrl.hasClients || ctrl.offset <= 1.0) return;
+    if (AppMotion.reduceMotionOf(context)) {
+      ctrl.jumpTo(0.0);
+    } else {
+      unawaited(
+        ctrl.animateTo(
+          0.0,
+          duration: AppMotion.cardSwap,
+          curve: AppMotion.swapCurve,
+        ),
+      );
+    }
+  }
+
   ScrollController _dayScrollControllerFor(TimelineFilter filter) {
-    if (filter == widget.timelineFilter && widget.scrollController != null) {
+    // 固定绑定外部 scrollController 至初始筛选页，绝不在切页/跨 50% 时交换控制器
+    // 导致双 CustomScrollView 同时卸载重挂载并丢失各自滚动位置。
+    if (filter == _externalControllerFilter &&
+        widget.scrollController != null) {
       return widget.scrollController!;
     }
     return _dayScrollControllers.putIfAbsent(filter, ScrollController.new);
@@ -807,6 +838,11 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     }
     final bool wasProgrammatic = _programmaticTargetPage == index;
     _programmaticTargetPage = null;
+    // 手指仍然按住拖动跨过 50% 时绝不触发整壳 setState 与重型业务回调，
+    // 统一交由 ScrollEndNotification 落定后再提交状态。
+    if (_isUserDragging && !wasProgrammatic) {
+      return;
+    }
     final nextFilter = TimelineFilter.values[index.clamp(
       0,
       TimelineFilter.values.length - 1,
@@ -1167,39 +1203,37 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
     );
 
     Widget buildFilterStrip({required EdgeInsetsGeometry padding}) {
-      return ValueListenableBuilder<double>(
-        valueListenable: _filterPageValue,
-        builder: (context, pagePos, _) {
-          final effectivePos = _zoomLevel == TimelineZoomLevel.day
-              ? pagePos
-              : _indexOfFilter(widget.timelineFilter).toDouble();
-          return SingleChildScrollView(
-            controller: _chipScrollCtrl,
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            padding: padding,
-            child: Row(
-              children: <Widget>[
-                for (int i = 0; i < TimelineFilter.values.length; i++)
-                  Padding(
-                    key: _filterChipKeys[TimelineFilter.values[i]],
-                    padding: EdgeInsets.only(
-                      right: i == TimelineFilter.values.length - 1 ? 0 : 6,
-                    ),
-                    child: _buildFilterChip(
-                      context,
-                      filter: TimelineFilter.values[i],
-                      highlight: (1.0 - (effectivePos - i).abs()).clamp(
-                        0.0,
-                        1.0,
-                      ),
-                      theme: theme,
-                    ),
-                  ),
-              ],
-            ),
-          );
-        },
+      return SingleChildScrollView(
+        controller: _chipScrollCtrl,
+        scrollDirection: Axis.horizontal,
+        physics: const BouncingScrollPhysics(),
+        padding: padding,
+        child: Row(
+          children: <Widget>[
+            for (int i = 0; i < TimelineFilter.values.length; i++)
+              Padding(
+                key: _filterChipKeys[TimelineFilter.values[i]],
+                padding: EdgeInsets.only(
+                  right: i == TimelineFilter.values.length - 1 ? 0 : 6,
+                ),
+                child: _TimelineFilterChip(
+                  filter: TimelineFilter.values[i],
+                  index: i,
+                  pagePosListenable: _filterPageValue,
+                  useStaticPagePos: _zoomLevel != TimelineZoomLevel.day,
+                  selectedFilter: widget.timelineFilter,
+                  theme: theme,
+                  onTap: () {
+                    final target = TimelineFilter.values[i];
+                    if (widget.timelineFilter != target) {
+                      V3HapticsBridge.trigger('light_tap');
+                      widget.onFilterChanged(target);
+                    }
+                  },
+                ),
+              ),
+          ],
+        ),
       );
     }
 
@@ -1461,23 +1495,61 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
                     : const Duration(milliseconds: 80),
                 tabBuilder: (context, level, isLevelActive) {
                   return switch (level) {
-                    TimelineZoomLevel.day => PageView.builder(
-                      key: const Key('timeline_filter_page_view'),
-                      controller: _filterPageCtrl,
-                      pageSnapping: false,
-                      physics: HomePagingPhysics(parent: lockedPagerPhysics),
-                      onPageChanged: _handlePageChanged,
-                      itemCount: TimelineFilter.values.length,
-                      itemBuilder: (context, pageIndex) {
-                        final pageFilter = TimelineFilter.values[pageIndex];
-                        return _buildFilterPageBody(
-                          context,
-                          pageFilter,
-                          windowSpec: windowSpec,
-                          effectiveGridColumns: effectiveGridColumns,
-                          scrollLockListenable: scrollLockListenable,
-                        );
+                    TimelineZoomLevel.day => NotificationListener<
+                      ScrollNotification
+                    >(
+                      onNotification: (notification) {
+                        if (notification.depth != 0) return false;
+                        if (notification is ScrollStartNotification &&
+                            notification.dragDetails != null) {
+                          _isUserDragging = true;
+                          if (_programmaticTargetPage != null) {
+                            _programmaticTargetPage = null;
+                            _programmaticAnimToken += 1;
+                          }
+                        } else if (notification is ScrollEndNotification) {
+                          _isUserDragging = false;
+                          if (_programmaticTargetPage == null &&
+                              _filterPageCtrl.hasClients &&
+                              _filterPageCtrl.position.haveDimensions) {
+                            final int settledIdx =
+                                (_filterPageCtrl.page ?? 0.0)
+                                    .round()
+                                    .clamp(0, TimelineFilter.values.length - 1);
+                            final settledFilter =
+                                TimelineFilter.values[settledIdx];
+                            if (settledFilter != widget.timelineFilter) {
+                              _scrollFilterChipIntoView(settledFilter);
+                              V3HapticsBridge.trigger('light_tap');
+                              widget.onFilterChanged(settledFilter);
+                            }
+                          }
+                        }
+                        return false;
                       },
+                      child: PageView.builder(
+                        key: const Key('timeline_filter_page_view'),
+                        controller: _filterPageCtrl,
+                        pageSnapping: false,
+                        physics: HomePagingPhysics(parent: lockedPagerPhysics),
+                        onPageChanged: _handlePageChanged,
+                        itemCount: TimelineFilter.values.length,
+                        itemBuilder: (context, pageIndex) {
+                          final pageFilter = TimelineFilter.values[pageIndex];
+                          return RepaintBoundary(
+                            key: ValueKey<String>(
+                              'timeline_filter_page_${pageFilter.name}',
+                            ),
+                            child: _buildFilterPageBody(
+                              context,
+                              pageFilter,
+                              windowSpec: windowSpec,
+                              effectiveGridColumns: effectiveGridColumns,
+                              scrollLockListenable: scrollLockListenable,
+                            ),
+                          );
+                        },
+                      ),
                     ),
                     TimelineZoomLevel.month => monthCols <= 1
                         ? TimelineMonthGalleryView(
@@ -1570,66 +1642,6 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
           ),
         ),
       ],
-    );
-  }
-
-  Widget _buildFilterChip(
-    BuildContext context, {
-    required TimelineFilter filter,
-    required double highlight,
-    required AdaptivePhotoTheme theme,
-  }) {
-    final Color bgColor = Color.lerp(
-      theme.cardSurfaceBg,
-      theme.controlActiveBg,
-      highlight,
-    )!;
-    final Color borderColor = Color.lerp(
-      theme.cardBorderColor,
-      theme.controlActiveBg,
-      highlight,
-    )!;
-    final Color textColor = Color.lerp(
-      theme.textPrimary,
-      theme.controlActiveFg,
-      highlight,
-    )!;
-
-    return Semantics(
-      button: true,
-      selected: filter == widget.timelineFilter,
-      label: '筛选${filter.label}',
-      child: SpringPressable(
-        key: Key('timeline_filter_${filter.name}'),
-        onTap: () {
-          if (widget.timelineFilter != filter) {
-            V3HapticsBridge.trigger('light_tap');
-            // 由父级回写 timelineFilter 后在 didUpdateWidget 单一路径驱动动画，避免双次启动竞态。
-            widget.onFilterChanged(filter);
-          }
-        },
-        borderRadius: 999,
-        rippleColor: theme.accent,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: bgColor,
-            border: Border.all(color: borderColor, width: 0.6),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: Text(
-              filter.label,
-              style: ThemeTypography.metaStyle(
-                fontSize: 11.8,
-                // 稳定字重避免滑动横移时胶囊宽度抖动
-                fontWeight: FontWeight.w500,
-                color: textColor,
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 
@@ -1733,6 +1745,230 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
       parent: const AlwaysScrollableScrollPhysics(),
     );
 
+    final double gridW = math.max(
+      48.0,
+      contentWidth - gridHPad * 2 - gridSpacing * (gridColumns - 1),
+    );
+    final double itemW = gridW / gridColumns;
+    final double itemH = itemW / (isCoarseDetent ? 0.84 : 1.0);
+    final List<_TimelineFlatRow> flatRows = groups.isEmpty
+        ? const <_TimelineFlatRow>[]
+        : memo.flatRowsFor(gridColumns);
+
+    Widget buildPhotoTile(
+      LibraryPhotoEntry entry,
+      String cKey,
+      int fullIdx,
+      bool selected,
+    ) {
+      _enqueueScrubPrebuildIfEligible(entry.photo);
+      final standardProvider = PhotoImageProviders.sharedGridTile(
+        entry.photo.assetPath,
+        logicalScreenWidth: contentWidth,
+        devicePixelRatio: dpr,
+        columns: gridColumns,
+        isAnimated: entry.photo.isAnimatedImage,
+        sha256: entry.photo.sha256,
+      );
+
+      final photoCard = Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          ValueListenableBuilder<bool>(
+            valueListenable: _scrubMicroTierNotifier,
+            builder: (context, useScrubMicro, _) {
+              final tileProvider = useScrubMicro
+                  ? PhotoImageProviders.scrubMicroTile(
+                      entry.photo.assetPath,
+                      logicalScreenWidth: contentWidth,
+                      devicePixelRatio: dpr,
+                      isAnimated: entry.photo.isAnimatedImage,
+                      sha256: entry.photo.sha256,
+                    )
+                  : standardProvider;
+              return GalleryPhotoCard(
+                photo: entry.photo,
+                provider: tileProvider,
+                theme: theme,
+                lightweight: true,
+                imageAlignment: entry.photo.smartAlignment,
+                sourceKey: _keyForPhoto(pageFilter, entry.photo.id),
+                hiddenPhotoIdListenable: widget.hiddenSourcePhotoId,
+                borderRadius: isDenseDetent ? 8 : (isCoarseDetent ? 10 : 11),
+                selectionMode: isSelecting,
+                isSelected: selected,
+                onTap: () {
+                  if (_dragSelectController.shouldSuppressTap) {
+                    return;
+                  }
+                  if (isSelecting) {
+                    V3HapticsBridge.trigger('light_tap');
+                    widget.onToggleSelectEntry(cKey, selected);
+                  } else {
+                    if (widget.onOpenPhotoWithProvider != null) {
+                      widget.onOpenPhotoWithProvider!(
+                        entries,
+                        fullIdx,
+                        _resolvePhotoRect,
+                        standardProvider,
+                      );
+                    } else if (widget.onOpenPhotoWithRect != null) {
+                      widget.onOpenPhotoWithRect!(
+                        entries,
+                        fullIdx,
+                        _resolvePhotoRect,
+                      );
+                    } else {
+                      widget.onOpenPhoto?.call(entries, fullIdx);
+                    }
+                  }
+                },
+                onLongPress: isSelecting
+                    ? null
+                    : () {
+                        if (_pinchController.isScrollLocked) {
+                          return;
+                        }
+                        V3HapticsBridge.trigger('light_tap');
+                        widget.onStartSelectEntry(cKey);
+                      },
+              );
+            },
+          ),
+          if (!isDenseDetent && !isSelecting)
+            Positioned(
+              right: 6,
+              bottom: 6,
+              child: ValueListenableBuilder(
+                valueListenable: widget.interactionStore
+                    .photoInteractionListenableFor(entry.photo.id),
+                builder: (context, _, _) {
+                  final totalHearts =
+                      entry.photo.initialHearts +
+                      widget.interactionStore.extraHeartsFor(entry.photo.id);
+                  final hasVoice = widget.interactionStore.hasVoiceNote(
+                    entry.photo.id,
+                  );
+                  final hasWhisper = widget.interactionStore
+                      .whispersFor(entry.photo)
+                      .isNotEmpty;
+                  if (!hasWhisper && !hasVoice && totalHearts < 2) {
+                    return const SizedBox.shrink();
+                  }
+                  return IgnorePointer(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: AppTheme.warmScrimDark.withValues(alpha: 0.56),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          if (hasVoice)
+                            const Icon(
+                              Icons.graphic_eq_rounded,
+                              size: 9.5,
+                              color: Colors.white,
+                            ),
+                          if (hasVoice && (hasWhisper || totalHearts >= 2))
+                            const SizedBox(width: 3),
+                          if (hasWhisper)
+                            const Icon(
+                              Icons.chat_bubble_outline_rounded,
+                              size: 9.5,
+                              color: Colors.white,
+                            ),
+                          if (hasWhisper && totalHearts >= 2)
+                            const SizedBox(width: 3),
+                          if (totalHearts >= 2)
+                            Icon(
+                              Icons.favorite_rounded,
+                              size: 9.5,
+                              color: theme.accent,
+                            ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+        ],
+      );
+
+      final Widget tileWidget;
+      if (isCoarseDetent) {
+        final captionText = entry.photo.caption.trim().isNotEmpty
+            ? entry.photo.caption.trim()
+            : entry.photo.location;
+        tileWidget = Container(
+          padding: const EdgeInsets.fromLTRB(5, 5, 5, 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            color: theme.paperFrameBg,
+            border: Border.all(color: theme.cardBorderColor, width: 0.7),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: theme.subtleShadowColor,
+                blurRadius: 10,
+                offset: const Offset(0, 3),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Expanded(child: photoCard),
+              const SizedBox(height: 5),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 3),
+                child: Row(
+                  children: <Widget>[
+                    Text(
+                      entry.photo.timeLabel,
+                      style: ThemeTypography.monoMetaStyle(
+                        color: theme.accent,
+                        fontSize: 10,
+                        letterSpacing: 0.25,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        captionText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ThemeTypography.metaStyle(
+                          color: theme.textSecondary,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      } else {
+        tileWidget = photoCard;
+      }
+
+      return GridDragSelectItem(
+        controller: isSelecting ? _dragSelectController : null,
+        itemKey: cKey,
+        index: fullIdx,
+        child: tileWidget,
+      );
+    }
+
+    // 单一虚拟化 SliverList.builder：无论库内有多少天（180~3000天），
+    // 恒定只有 1 个 Sliver，彻底根治多 SliverGrid 强制预构建全部日期首张卡片并冲爆 ImageCache 的灾难。
     final Widget scrollView = NotificationListener<ScrollNotification>(
       onNotification: (n) => _handleVerticalScrollNotification(n, pageFilter),
       child: CustomScrollView(
@@ -1744,337 +1980,137 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
           if (groups.isEmpty)
             _buildEmptyStateSliver(theme, pageFilter, safeBottom)
           else ...<Widget>[
-            for (final group in groups) ...<Widget>[
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    sectionHPad + safeLeft,
-                    12,
-                    sectionHPad + safeRight,
-                    9,
-                  ),
-                  child: _TimelineDateSectionHeader(
-                    dateLabel: group.dateLabel,
-                    count: group.entries.length,
-                    theme: theme,
-                    isSelecting: widget.isSelecting,
-                    allSelected:
-                        widget.isSelecting &&
-                        group.entries.isNotEmpty &&
-                        group.entries.every(
-                          (e) => selectedCompositeKeys.contains(
-                            widget.compositeKeyFor(e),
-                          ),
-                        ),
-                    onToggleSelectDay: widget.isSelecting
-                        ? () {
-                            final allSelected =
-                                group.entries.isNotEmpty &&
-                                group.entries.every(
-                                  (e) => selectedCompositeKeys.contains(
-                                    widget.compositeKeyFor(e),
-                                  ),
-                                );
-                            for (final e in group.entries) {
-                              final cKey = widget.compositeKeyFor(e);
-                              final currentlySelected = selectedCompositeKeys
-                                  .contains(cKey);
-                              if (allSelected && currentlySelected) {
-                                if (widget.onSetSelectEntry != null) {
-                                  widget.onSetSelectEntry!(cKey, false);
-                                } else {
-                                  widget.onToggleSelectEntry(cKey, true);
-                                }
-                              } else if (!allSelected && !currentlySelected) {
-                                if (widget.onSetSelectEntry != null) {
-                                  widget.onSetSelectEntry!(cKey, true);
-                                } else {
-                                  widget.onToggleSelectEntry(cKey, false);
-                                }
-                              }
-                            }
-                          }
-                        : null,
-                  ),
-                ),
-              ),
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(
-                  gridHPad + safeLeft,
-                  0,
-                  gridHPad + safeRight,
-                  0,
-                ),
-                sliver: SliverGrid(
-                  delegate: SliverChildBuilderDelegate(
-                    (context, idx) {
-                      final entry = group.entries[idx];
-                      final cKey = widget.compositeKeyFor(entry);
-                      final fullIdx = indexMap[cKey] ?? 0;
-                      final selected = selectedCompositeKeys.contains(cKey);
-                      _enqueueScrubPrebuildIfEligible(entry.photo);
-                      // V10.0 共享标准网格离散解码桶：传入真实列数防止平板 6/8 列高密度网格爆内存；
-                      // V12.0 M2 (`P-04`)：高速甩滑期间切至 120px 极速微缩层，停稳 120ms 恢复标准清晰网格层，Hero 始终复用标准底图。
-                      final standardProvider = PhotoImageProviders.sharedGridTile(
-                        entry.photo.assetPath,
-                        logicalScreenWidth: contentWidth,
-                        devicePixelRatio: dpr,
-                        columns: gridColumns,
-                        isAnimated: entry.photo.isAnimatedImage,
-                        sha256: entry.photo.sha256,
-                      );
-
-                      final photoCard = Stack(
-                        fit: StackFit.expand,
-                        children: <Widget>[
-                          ValueListenableBuilder<bool>(
-                            valueListenable: _scrubMicroTierNotifier,
-                            builder: (context, useScrubMicro, _) {
-                              final tileProvider = useScrubMicro
-                                  ? PhotoImageProviders.scrubMicroTile(
-                                      entry.photo.assetPath,
-                                      logicalScreenWidth: contentWidth,
-                                      devicePixelRatio: dpr,
-                                      isAnimated: entry.photo.isAnimatedImage,
-                                      sha256: entry.photo.sha256,
-                                    )
-                                  : standardProvider;
-                              return GalleryPhotoCard(
-                                photo: entry.photo,
-                                provider: tileProvider,
-                                theme: theme,
-                                lightweight: true,
-                                imageAlignment: entry.photo.smartAlignment,
-                                sourceKey: _keyForPhoto(
-                                  pageFilter,
-                                  entry.photo.id,
-                                ),
-                                hiddenPhotoIdListenable:
-                                    widget.hiddenSourcePhotoId,
-                                borderRadius: isDenseDetent
-                                    ? 8
-                                    : (isCoarseDetent ? 10 : 11),
-                                selectionMode: isSelecting,
-                                isSelected: selected,
-                                onTap: () {
-                                  if (_dragSelectController.shouldSuppressTap) {
-                                    return;
-                                  }
-                                  if (isSelecting) {
-                                    V3HapticsBridge.trigger('light_tap');
-                                    widget.onToggleSelectEntry(cKey, selected);
-                                  } else {
-                                    if (widget.onOpenPhotoWithProvider != null) {
-                                      widget.onOpenPhotoWithProvider!(
-                                        entries,
-                                        fullIdx,
-                                        _resolvePhotoRect,
-                                        standardProvider,
-                                      );
-                                    } else if (widget.onOpenPhotoWithRect !=
-                                        null) {
-                                      widget.onOpenPhotoWithRect!(
-                                        entries,
-                                        fullIdx,
-                                        _resolvePhotoRect,
-                                      );
+            SliverList(
+              delegate: SliverChildBuilderDelegate(
+                (context, rowIndex) {
+                  final row = flatRows[rowIndex];
+                  final group = groups[row.groupIndex];
+                  if (row.isHeader) {
+                    return Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        sectionHPad + safeLeft,
+                        12,
+                        sectionHPad + safeRight,
+                        9,
+                      ),
+                      child: _TimelineDateSectionHeader(
+                        dateLabel: group.dateLabel,
+                        count: group.entries.length,
+                        theme: theme,
+                        isSelecting: widget.isSelecting,
+                        allSelected:
+                            widget.isSelecting &&
+                            group.entries.isNotEmpty &&
+                            group.entries.every(
+                              (e) => selectedCompositeKeys.contains(
+                                widget.compositeKeyFor(e),
+                              ),
+                            ),
+                        onToggleSelectDay: widget.isSelecting
+                            ? () {
+                                final allSelected =
+                                    group.entries.isNotEmpty &&
+                                    group.entries.every(
+                                      (e) => selectedCompositeKeys.contains(
+                                        widget.compositeKeyFor(e),
+                                      ),
+                                    );
+                                for (final e in group.entries) {
+                                  final cKey = widget.compositeKeyFor(e);
+                                  final currentlySelected =
+                                      selectedCompositeKeys.contains(cKey);
+                                  if (allSelected && currentlySelected) {
+                                    if (widget.onSetSelectEntry != null) {
+                                      widget.onSetSelectEntry!(cKey, false);
                                     } else {
-                                      widget.onOpenPhoto?.call(
-                                        entries,
-                                        fullIdx,
-                                      );
+                                      widget.onToggleSelectEntry(cKey, true);
+                                    }
+                                  } else if (!allSelected &&
+                                      !currentlySelected) {
+                                    if (widget.onSetSelectEntry != null) {
+                                      widget.onSetSelectEntry!(cKey, true);
+                                    } else {
+                                      widget.onToggleSelectEntry(cKey, false);
                                     }
                                   }
-                                },
-                                onLongPress: isSelecting
-                                    ? null
-                                    : () {
-                                        if (_pinchController.isScrollLocked) {
-                                          return;
-                                        }
-                                        V3HapticsBridge.trigger('light_tap');
-                                        widget.onStartSelectEntry(cKey);
-                                      },
-                              );
-                            },
-                          ),
-                          if (!isDenseDetent && !isSelecting)
-                            Positioned(
-                              right: 6,
-                              bottom: 6,
-                              child: ValueListenableBuilder(
-                                valueListenable: widget.interactionStore
-                                    .photoInteractionListenableFor(
-                                      entry.photo.id,
-                                    ),
-                                builder: (context, _, _) {
-                                  final totalHearts =
-                                      entry.photo.initialHearts +
-                                      widget.interactionStore.extraHeartsFor(
-                                        entry.photo.id,
+                                }
+                              }
+                            : null,
+                      ),
+                    );
+                  }
+
+                  final int startIdx = row.itemStart;
+                  final int endIdx = math.min(
+                    startIdx + gridColumns,
+                    group.entries.length,
+                  );
+                  final int countInRow = endIdx - startIdx;
+                  return Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      gridHPad + safeLeft,
+                      0,
+                      gridHPad + safeRight,
+                      row.isLastRowInGroup ? 0 : gridSpacing,
+                    ),
+                    child: SizedBox(
+                      height: itemH,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          for (int col = 0; col < gridColumns; col++) ...<
+                            Widget
+                          >[
+                            if (col > 0) SizedBox(width: gridSpacing),
+                            Expanded(
+                              child: col < countInRow
+                                  ? (() {
+                                      final entry =
+                                          group.entries[startIdx + col];
+                                      final cKey = widget.compositeKeyFor(
+                                        entry,
                                       );
-                                  final hasVoice = widget.interactionStore
-                                      .hasVoiceNote(entry.photo.id);
-                                  final hasWhisper = widget.interactionStore
-                                      .whispersFor(entry.photo)
-                                      .isNotEmpty;
-                                  if (!hasWhisper &&
-                                      !hasVoice &&
-                                      totalHearts < 2) {
-                                    return const SizedBox.shrink();
-                                  }
-                                  return IgnorePointer(
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 5,
-                                        vertical: 3,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(
-                                          999,
-                                        ),
-                                        color: AppTheme.warmScrimDark
-                                            .withValues(alpha: 0.56),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: <Widget>[
-                                          if (hasVoice)
-                                            const Icon(
-                                              Icons.graphic_eq_rounded,
-                                              size: 9.5,
-                                              color: Colors.white,
-                                            ),
-                                          if (hasVoice &&
-                                              (hasWhisper || totalHearts >= 2))
-                                            const SizedBox(width: 3),
-                                          if (hasWhisper)
-                                            const Icon(
-                                              Icons.chat_bubble_outline_rounded,
-                                              size: 9.5,
-                                              color: Colors.white,
-                                            ),
-                                          if (hasWhisper && totalHearts >= 2)
-                                            const SizedBox(width: 3),
-                                          if (totalHearts >= 2)
-                                            Icon(
-                                              Icons.favorite_rounded,
-                                              size: 9.5,
-                                              color: theme.accent,
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
+                                      final fullIdx = indexMap[cKey] ?? 0;
+                                      final selected = selectedCompositeKeys
+                                          .contains(cKey);
+                                      return buildPhotoTile(
+                                        entry,
+                                        cKey,
+                                        fullIdx,
+                                        selected,
+                                      );
+                                    })()
+                                  : const SizedBox.shrink(),
                             ),
+                          ],
                         ],
-                      );
-
-                      Widget tileWidget;
-                      if (isCoarseDetent) {
-                        final captionText =
-                            entry.photo.caption.trim().isNotEmpty
-                            ? entry.photo.caption.trim()
-                            : entry.photo.location;
-                        tileWidget = Container(
-                          padding: const EdgeInsets.fromLTRB(5, 5, 5, 6),
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(14),
-                            color: theme.paperFrameBg,
-                            border: Border.all(
-                              color: theme.cardBorderColor,
-                              width: 0.7,
-                            ),
-                            boxShadow: <BoxShadow>[
-                              BoxShadow(
-                                color: theme.subtleShadowColor,
-                                blurRadius: 10,
-                                offset: const Offset(0, 3),
-                              ),
-                            ],
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: <Widget>[
-                              Expanded(child: photoCard),
-                              const SizedBox(height: 5),
-                              Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 3,
-                                ),
-                                child: Row(
-                                  children: <Widget>[
-                                    Text(
-                                      entry.photo.timeLabel,
-                                      style: ThemeTypography.monoMetaStyle(
-                                        color: theme.accent,
-                                        fontSize: 10,
-                                        letterSpacing: 0.25,
-                                        fontWeight: FontWeight.w500,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 5),
-                                    Expanded(
-                                      child: Text(
-                                        captionText,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: ThemeTypography.metaStyle(
-                                          color: theme.textSecondary,
-                                          fontSize: 10.5,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      } else {
-                        tileWidget = photoCard;
-                      }
-
-                      return GridDragSelectItem(
-                        controller: isSelecting ? _dragSelectController : null,
-                        itemKey: cKey,
-                        index: fullIdx,
-                        child: tileWidget,
-                      );
-                    },
-                    childCount: group.entries.length,
-                  ),
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: gridColumns,
-                    crossAxisSpacing: gridSpacing,
-                    mainAxisSpacing: gridSpacing,
-                    childAspectRatio: isCoarseDetent ? 0.84 : 1.0,
-                  ),
-                ),
+                      ),
+                    ),
+                  );
+                },
+                childCount: flatRows.length,
+                addAutomaticKeepAlives: false,
+                addRepaintBoundaries: true,
               ),
-            ],
+            ),
             SliverToBoxAdapter(child: SizedBox(height: bottomClearance)),
           ],
         ],
       ),
     );
 
+    // 始终保持固定 GridDragSelectRegion 树深度，绝不在切换活跃筛选时卸载重挂载 CustomScrollView。
     return Stack(
       children: <Widget>[
-        if (pageFilter == widget.timelineFilter)
-          GridDragSelectRegion(
-            controller: _dragSelectController,
-            enabled: isSelecting,
-            scrollController: scrollCtrl,
-            orderedItemKeys: memo.orderedKeys,
-            isSelected: (key) => selectedCompositeKeys.contains(key),
-            onApplySelection: _applyDragSelection,
-            child: scrollView,
-          )
-        else
-          scrollView,
+        GridDragSelectRegion(
+          controller: _dragSelectController,
+          enabled: isSelecting && pageFilter == widget.timelineFilter,
+          scrollController: scrollCtrl,
+          orderedItemKeys: memo.orderedKeys,
+          isSelected: (key) => selectedCompositeKeys.contains(key),
+          onApplySelection: _applyDragSelection,
+          child: scrollView,
+        ),
         if (scrubberEnabled)
           Positioned.fill(
             right: safeRight,
@@ -2100,6 +2136,142 @@ class _HomeTimelineViewState extends State<HomeTimelineView> {
   }
 }
 
+class _TimelineFlatRow {
+  const _TimelineFlatRow.header(this.groupIndex)
+    : isHeader = true,
+      itemStart = 0,
+      isLastRowInGroup = false;
+
+  const _TimelineFlatRow.photos({
+    required this.groupIndex,
+    required this.itemStart,
+    required this.isLastRowInGroup,
+  }) : isHeader = false;
+
+  final bool isHeader;
+  final int groupIndex;
+  final int itemStart;
+  final bool isLastRowInGroup;
+}
+
+class _TimelineFilterChip extends StatefulWidget {
+  const _TimelineFilterChip({
+    required this.filter,
+    required this.index,
+    required this.pagePosListenable,
+    required this.useStaticPagePos,
+    required this.selectedFilter,
+    required this.theme,
+    required this.onTap,
+  });
+
+  final TimelineFilter filter;
+  final int index;
+  final ValueListenable<double> pagePosListenable;
+  final bool useStaticPagePos;
+  final TimelineFilter selectedFilter;
+  final AdaptivePhotoTheme theme;
+  final VoidCallback onTap;
+
+  @override
+  State<_TimelineFilterChip> createState() => _TimelineFilterChipState();
+}
+
+class _TimelineFilterChipState extends State<_TimelineFilterChip> {
+  double _highlight = 0.0;
+
+  double _computeHighlight() {
+    if (widget.useStaticPagePos) {
+      return widget.filter == widget.selectedFilter ? 1.0 : 0.0;
+    }
+    final pos = widget.pagePosListenable.value;
+    return (1.0 - (pos - widget.index).abs()).clamp(0.0, 1.0);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _highlight = _computeHighlight();
+    widget.pagePosListenable.addListener(_onPagePosChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _TimelineFilterChip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.pagePosListenable != widget.pagePosListenable) {
+      oldWidget.pagePosListenable.removeListener(_onPagePosChanged);
+      widget.pagePosListenable.addListener(_onPagePosChanged);
+    }
+    _highlight = _computeHighlight();
+  }
+
+  @override
+  void dispose() {
+    widget.pagePosListenable.removeListener(_onPagePosChanged);
+    super.dispose();
+  }
+
+  void _onPagePosChanged() {
+    if (!mounted || widget.useStaticPagePos) return;
+    final next = _computeHighlight();
+    // 远端胶囊（highlight 始终为 0）拖动期间零 rebuild。
+    if ((next - _highlight).abs() < 0.004) return;
+    setState(() => _highlight = next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final h = _highlight;
+    final Color bgColor = Color.lerp(
+      theme.cardSurfaceBg,
+      theme.controlActiveBg,
+      h,
+    )!;
+    final Color borderColor = Color.lerp(
+      theme.cardBorderColor,
+      theme.controlActiveBg,
+      h,
+    )!;
+    final Color textColor = Color.lerp(
+      theme.textPrimary,
+      theme.controlActiveFg,
+      h,
+    )!;
+
+    return Semantics(
+      button: true,
+      selected: widget.filter == widget.selectedFilter,
+      label: '筛选${widget.filter.label}',
+      child: SpringPressable(
+        key: Key('timeline_filter_${widget.filter.name}'),
+        onTap: widget.onTap,
+        borderRadius: 999,
+        rippleColor: theme.accent,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: bgColor,
+            border: Border.all(color: borderColor, width: 0.6),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Text(
+              widget.filter.label,
+              style: ThemeTypography.metaStyle(
+                fontSize: 11.8,
+                // 稳定字重避免滑动横移时胶囊宽度抖动
+                fontWeight: FontWeight.w500,
+                color: textColor,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _MemoizedTimelinePage {
   _MemoizedTimelinePage({
     required this.entriesRef,
@@ -2114,6 +2286,32 @@ class _MemoizedTimelinePage {
   final List<String> orderedKeys;
   final Map<String, TimelineSectionOffsetIndex> sectionIndexCache =
       <String, TimelineSectionOffsetIndex>{};
+  final Map<int, List<_TimelineFlatRow>> _flatRowsCache =
+      <int, List<_TimelineFlatRow>>{};
+
+  List<_TimelineFlatRow> flatRowsFor(int columns) {
+    final safeCols = columns < 1 ? 1 : columns;
+    final cached = _flatRowsCache[safeCols];
+    if (cached != null) return cached;
+    final rows = <_TimelineFlatRow>[];
+    for (var g = 0; g < groups.length; g++) {
+      final count = groups[g].entries.length;
+      if (count == 0) continue;
+      rows.add(_TimelineFlatRow.header(g));
+      for (var start = 0; start < count; start += safeCols) {
+        rows.add(
+          _TimelineFlatRow.photos(
+            groupIndex: g,
+            itemStart: start,
+            isLastRowInGroup: start + safeCols >= count,
+          ),
+        );
+      }
+    }
+    final frozen = List<_TimelineFlatRow>.unmodifiable(rows);
+    _flatRowsCache[safeCols] = frozen;
+    return frozen;
+  }
 }
 
 /// 顶部极克制「日 / 月 / 年」三档切换（`<= 345dp` 窄屏自动收敛为单枚循环切换胶囊防溢出，

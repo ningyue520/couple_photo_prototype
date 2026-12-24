@@ -25,6 +25,7 @@ extension _HomeGallery on _HomeShellPageState {
           valueListenable: _gridColumnsNotifier,
           builder: (context, gridColumns, _) => HomeTimelineView(
             scrollController: _timelineScrollController,
+            scrollToTopSignal: _timelineScrollToTopSignal,
             theme: theme,
             interactionStore: widget.interactionStore,
             filteredEntries: filteredTimeline,
