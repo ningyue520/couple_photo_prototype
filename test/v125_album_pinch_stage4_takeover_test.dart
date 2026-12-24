@@ -306,6 +306,120 @@ _enterIndependentReturn(
 }
 
 void main() {
+  for (final bottom in [false, true]) {
+    testWidgets('edge edit reanchors before crossing (bottom=$bottom)', (
+      tester,
+    ) async {
+      final env = await _pumpAlbumGrid(
+        tester,
+        scrollFraction: bottom ? 1 : 0,
+        photoCount: bottom ? 121 : 120,
+      );
+      final destination = env.library.createAlbum(
+        title: 'Destination',
+        initialPhotos: [env.album.photos.first.copyWith(id: 'destination_0')],
+      );
+      await tester.pumpAndSettle();
+      final id = bottom
+          ? _pickCenterCardId(tester, modulo: 3, remainder: 1)
+          : 'p3';
+      final center = _cardRect(tester, id).center;
+      final a = await tester.startGesture(
+        center - const Offset(0, 50),
+        pointer: 991,
+      );
+      final b = await tester.startGesture(
+        center + const Offset(0, 50),
+        pointer: 992,
+      );
+      await tester.pump();
+      env.library.movePhotos(
+        fromAlbumId: env.album.albumId,
+        toAlbumId: destination.albumId,
+        photoIds: ['p0'],
+      );
+      await tester.pump();
+      final position = env.scrollController.position;
+      expect(position.pixels, bottom ? position.maxScrollExtent : 0);
+      var distance = 100.0;
+      var crossed = false;
+      for (var step = 0; step < 800; step++) {
+        final before = _cardRect(tester, id);
+        final previousColumns = _gridColumns(tester);
+        distance += 0.1;
+        await a.moveTo(center - Offset(0, distance / 2));
+        await b.moveTo(center + Offset(0, distance / 2));
+        await tester.pump(const Duration(milliseconds: 16));
+        if (_gridColumns(tester) != previousColumns) {
+          crossed = true;
+          final after = _cardRect(tester, id);
+          expect((after.center - before.center).distance, lessThan(1.0));
+          break;
+        }
+      }
+      expect(crossed, isTrue);
+      await a.up();
+      await b.up();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('an edit during another row return preserves both rows', (
+    tester,
+  ) async {
+    final env = await _pumpAlbumGrid(tester);
+    final dest = env.library.createAlbum(
+      title: 'Destination',
+      initialPhotos: [env.album.photos.first.copyWith(id: 'destination_0')],
+    );
+    await tester.pumpAndSettle();
+    final first = await _releaseThreeToTwo(tester);
+    final index = int.parse(first.substring(1));
+    final id = 'p${index + 4}';
+    final center = _cardRect(tester, id).center + const Offset(20, -30);
+    final a = await tester.startGesture(center - const Offset(70, 0));
+    final b = await tester.startGesture(center + const Offset(70, 0));
+    await tester.pump();
+    final held = _cardRect(tester, id).center;
+    final old = _cardRect(tester, first).center;
+    env.library.movePhotos(
+      fromAlbumId: env.album.albumId,
+      toAlbumId: dest.albumId,
+      photoIds: ['p${index + 1}'],
+    );
+    await tester.pump();
+    final after = _cardRect(tester, id).center;
+    final oldAfter = _cardRect(tester, first).center;
+    await a.up();
+    await b.up();
+    await tester.pump();
+    final released = _cardRect(tester, first).center;
+    await tester.pumpAndSettle();
+    expect((after - held).distance, lessThan(1));
+    expect((oldAfter - old).distance, lessThan(1));
+    expect((released - oldAfter).distance, lessThan(1));
+  });
+
+  testWidgets('overlap regrab keeps the painted card still', (tester) async {
+    await _pumpAlbumGrid(tester);
+    final id = await _releaseThreeToTwo(tester, waitMs: 0);
+    final below = 'p${int.parse(id.substring(1)) - 3}';
+    final before = _cardRect(tester, id);
+    final overlap = before.intersect(_cardRect(tester, below));
+    expect(overlap.width, greaterThan(10));
+    final a = await tester.startGesture(overlap.center - const Offset(0, 50));
+    final b = await tester.startGesture(overlap.center + const Offset(0, 50));
+    await tester.pump();
+    await _pumpFrames(tester, 80);
+    final after = _cardRect(tester, id);
+    await a.up();
+    await b.up();
+    await tester.pumpAndSettle();
+    expect((before.center - after.center).distance, lessThan(1));
+  });
+
+
   testWidgets('the last painted focal card wins overlapping taps', (
     tester,
   ) async {

@@ -771,7 +771,7 @@ extension _PhotoViewerPart06 on _PhotoViewerPageState {
           },
           itemBuilder: (context, index) {
             final photo = entries[index].photo;
-            final thumbProvider = widget.thumbnailProviders[photo.id];
+            final thumbProvider = _thumbnailForEntry(entries[index]);
             final gestureKey = _gestureKeys.putIfAbsent(
               photo.id,
               () => GlobalKey<ExtendedImageGestureState>(),

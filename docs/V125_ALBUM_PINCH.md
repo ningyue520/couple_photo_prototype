@@ -43,3 +43,17 @@ The last painted focal card can extend beyond its sliver cell. Hit test that
 card in painted coordinates first, retaining the normal grid fallback. Cover
 the overlap on release and the next two frames, plus same-row and row-wrap
 removals with a one-logical-pixel tolerance.
+
+## Independent audit follow-up (5852648)
+
+When an edit moves a held photo during another row's return, capture the
+painted tile origins before transferring the row clock. Releasing the new
+row must neither restart the previous return nor discard the new shift.
+For an overlapping grab, prefer the card keyed for last paint. A frozen
+tile still wins over ordinary slots when there is no painted focal match.
+
+A content edit can change the scroll limits. Reconcile the edit target
+against the new layout in applyContentDimensions. Carry the unreachable
+part of the scroll as a change to the vertical pivot. The fingers may then
+be outside the card. Clamping that fraction to the card would introduce a
+second jump on the next detent. This does not add space beyond the album.

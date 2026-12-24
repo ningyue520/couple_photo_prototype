@@ -13,3 +13,11 @@ timeline behavior and edge spacing. No distribution or physical device work.
    with both graphics configurations. Report 3-to-4 timings separately
    from functional acceptance. Device pacing and long runs remain separate.
 4. Archive results, limitations and the exact review range outside the tree.
+
+## Follow-up to independent audit 5852648
+
+Reproduce the overlapping row clocks, viewport clamping and conflicting
+overlap capture. Verify active edits keep the held photo and old row
+continuous and that the next crossing uses actual viewport bounds. Check
+viewer placeholders against the target media. Keep the same QA 5239
+boundaries and run the original reproducers, full suite and Android gates.

@@ -137,3 +137,6 @@
 
 - V12.5 final integration joins QA 5239 (acdd3ef) with the album/viewer branch (15ce183). Test a preceding removal both while held and after release. The two states need different handling. The default sliver hit order misses the painted focal card outside its original cell. Check overlap using actual hit paths during the first 16 ms after release.
 - Keep lazy album thumbnail lookup consistent with first-match live entries for legacy duplicates. This does not establish support for two simultaneously visible cards with the same ID. The integration branch has no assigned distribution build number.
+
+- Audit 5852648: at either scroll limit, test removal while holding followed by a real detent change. Measure the removal frame separately from the crossing. Updating only the bounded scroll offset leaves the visual pivot wrong when the finger midpoint is now outside the card.
+- A viewer placeholder can outlive its media after a sync replacement. Check the loading state separately from the zoom exit. Keep the seeded photo identity after provider eviction. The album path must not scan all entries a second time merely to validate one thumbnail.

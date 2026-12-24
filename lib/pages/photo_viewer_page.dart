@@ -76,6 +76,10 @@ part 'photo_viewer/photo_viewer_part_04.dart';
 part 'photo_viewer/photo_viewer_part_05.dart';
 part 'photo_viewer/photo_viewer_part_06.dart';
 
+abstract interface class ViewerThumbnailSource {
+  ImageProvider? thumbnailFor(PhotoItem photo);
+}
+
 /// 页面二：全屏看图页（V4 零重影单图层转场 × 随手多维返回 × 真·随图自适应明暗配色 × 3D 翻面水晶明信片）。
 class PhotoViewerPage extends StatefulWidget {
   const PhotoViewerPage({
@@ -283,6 +287,41 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   List<LibraryPhotoEntry>? _liveEntriesSourceRef;
   bool? _liveEntriesFollowCache;
   List<LibraryPhotoEntry>? _liveEntriesCache;
+  Map<String, LibraryPhotoEntry?>? _thumbnailSources;
+
+  bool _sameThumbnailMedia(LibraryPhotoEntry a, LibraryPhotoEntry b) =>
+      a.album.albumId == b.album.albumId &&
+      a.photo.id == b.photo.id &&
+      a.photo.assetPath == b.photo.assetPath &&
+      a.photo.sha256 == b.photo.sha256 &&
+      a.photo.isAnimatedImage == b.photo.isAnimatedImage;
+
+  ImageProvider? _thumbnailForEntry(LibraryPhotoEntry entry) {
+    final providers = widget.thumbnailProviders;
+    if (providers is ViewerThumbnailSource) {
+      return (providers as ViewerThumbnailSource).thumbnailFor(entry.photo);
+    }
+    if (widget.thumbnailProviders.isEmpty) return null;
+    var sources = _thumbnailSources;
+    if (sources == null) {
+      sources = <String, LibraryPhotoEntry?>{};
+      for (final source in widget.entries) {
+        final id = source.photo.id;
+        if (sources.containsKey(id)) {
+          final previous = sources[id];
+          if (previous != null && !_sameThumbnailMedia(previous, source)) {
+            sources[id] = null;
+          }
+        } else {
+          sources[id] = source;
+        }
+      }
+      _thumbnailSources = sources;
+    }
+    final source = sources[entry.photo.id];
+    if (source == null || !_sameThumbnailMedia(source, entry)) return null;
+    return widget.thumbnailProviders[entry.photo.id];
+  }
 
   // 入场动画完成门控：延后 HDR 色域切换、邻页预热、尺寸解析与 372dp 右侧栏挂载至转场落定
   Animation<double>? _trackedRouteAnimation;
@@ -553,6 +592,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   @override
   void didUpdateWidget(covariant PhotoViewerPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.entries, widget.entries)) _thumbnailSources = null;
     if (oldWidget.followRelocatedEntries != widget.followRelocatedEntries ||
         oldWidget.entries != widget.entries) {
       _followRelocatedEntries = _resolveFollowRelocatedEntries();

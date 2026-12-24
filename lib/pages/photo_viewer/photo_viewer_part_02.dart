@@ -567,7 +567,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
                 initialIndex: 0,
                 interactionStore: widget.interactionStore,
                 libraryStore: widget.libraryStore,
-                thumbnailProviders: widget.thumbnailProviders,
+                thumbnailProviders: const <String, ImageProvider>{},
                 ritualsStore: widget.ritualsStore,
                 coupleSpaceStore: widget.coupleSpaceStore,
               ),
@@ -580,9 +580,9 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
             0,
             searchEntries.length - 1,
           );
-          final targetPhotoId = searchEntries[safeTarget].photo.id;
+          final target = searchEntries[safeTarget];
           final localIdx = _liveEntries.indexWhere(
-            (e) => e.photo.id == targetPhotoId,
+            (e) => _sameThumbnailMedia(e, target),
           );
           if (localIdx >= 0) {
             _jumpToIndexFromFilmstrip(localIdx, immediate: true);
@@ -595,7 +595,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
                 initialIndex: safeTarget,
                 interactionStore: widget.interactionStore,
                 libraryStore: widget.libraryStore,
-                thumbnailProviders: widget.thumbnailProviders,
+                thumbnailProviders: const <String, ImageProvider>{},
                 ritualsStore: widget.ritualsStore,
                 coupleSpaceStore: widget.coupleSpaceStore,
               ),

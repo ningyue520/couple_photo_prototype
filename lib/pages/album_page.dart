@@ -203,6 +203,16 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         focus.frozenTravelX;
     final oldY = focus.y(count) +
         (focus.frozenTravel == null ? 0.0 : focus.initialTravelY);
+    if (_settlingRow != null) {
+      // Transfer the outgoing row to tile travel before the held row
+      // takes ownership of horizontal compensation and its release clock.
+      final stage = _scrollableStageKey.currentContext?.findRenderObject();
+      if (stage is! RenderBox || !stage.hasSize) return false;
+      _captureReflowOrigins(focus, stage.localToGlobal(Offset.zero) & stage.size);
+      _settlingRow = null;
+      _rowSettle.stop();
+      _reflow.forward(from: 0);
+    }
     _reflowOrigins.remove(focus.id);
     focus.reanchorInPlace(
       nextId: focus.id,
@@ -212,13 +222,14 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       nextPrecedingCounts: preceding,
       nextColumns: count,
       nextDetentIndex: focus.activeDetentIndex,
-      nextScroll: position.pixels,
+      nextScroll: position.pinchTarget ?? position.pixels,
       remainingDx: 0,
       nextFraction: focus.fraction,
     );
     focus.activeShift = oldX - focus.x(count);
     focus.scroll += focus.y(count) - oldY;
     position.pinchTarget = focus.scroll;
+    position.editedFocus = focus;
     return true;
   }
 
@@ -269,14 +280,15 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       );
       final distance = (nearest - center).distanceSquared;
       if (distance > best) continue;
-      // An independently returning tile can overlap a stationary neighbour.
-      // A repeat grab should stop that return, not select the tile behind it.
-      if (distance == best &&
-          (distance != 0 || _findActiveTileTravel(box)?.isFrozen != true)) {
-        continue;
-      }
       final item = ctx.findAncestorWidgetOfExactType<GridDragSelectItem>();
       if (item == null) continue;
+      // The keyed focal card paints above overlapping travelling neighbours.
+      final paintedFocal = item.key != null;
+      if (distance == best &&
+          (distance != 0 ||
+              (!paintedFocal && _findActiveTileTravel(box)?.isFrozen != true))) {
+        continue;
+      }
       final point = box.globalToLocal(nearest);
       nearestItem = item;
       nearestBox = box;
@@ -286,7 +298,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
         (point.dy / box.size.height).clamp(0.0, 1.0),
       );
       best = distance;
-      if (best == 0 && _findActiveTileTravel(box)?.isFrozen == true) break;
+      if (best == 0 && paintedFocal) break;
     }
     if (nearestItem == null || nearestBox == null) {
       if (!_rowSettle.isAnimating) _rowSettle.value = 0;
@@ -365,6 +377,19 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     );
   }
 
+  void _captureReflowOrigins(_GridFocus focus, Rect bounds) {
+    _clearTileTravel();
+    for (final entry in _itemKeys.entries) {
+      if (entry.key == focus.id) continue;
+      final box = entry.value.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+      final center = box.localToGlobal(box.size.center(Offset.zero));
+      if (center.isFinite && bounds.inflate(box.size.height).contains(center)) {
+        _reflowOrigins[entry.key] = center;
+      }
+    }
+  }
+
   void _alignFocus(int columns, List<PinchZoomDetent<int>> detents) {
     final focus = _focus;
     if (focus == null ||
@@ -377,6 +402,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
       return;
     }
     final position = _scrollController.position as _AlbumPosition;
+    position.editedFocus = null;
     position.pinchTarget =
         focus.scroll +
         focus.y(columns) -
@@ -389,16 +415,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     final stage = _scrollableStageKey.currentContext?.findRenderObject();
     if (stage is! RenderBox || !stage.hasSize) return;
     final bounds = stage.localToGlobal(Offset.zero) & stage.size;
-    _clearTileTravel();
-    for (final entry in _itemKeys.entries) {
-      if (entry.key == focus.id) continue;
-      final box = entry.value.currentContext?.findRenderObject();
-      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
-      final center = box.localToGlobal(box.size.center(Offset.zero));
-      if (center.isFinite && bounds.inflate(box.size.height).contains(center)) {
-        _reflowOrigins[entry.key] = center;
-      }
-    }
+    _captureReflowOrigins(focus, bounds);
     focus.onColumnsChanged(
       nextColumns: columns,
       nextDetentIndex: _detentIndexForColumns(detents, columns),
@@ -1484,7 +1501,7 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
     final resolvedInitialProvider = initialProvider ?? thumbnail(initial);
     final thumbProviders = _AlbumLazyThumbProviderMap(
       photos: photos,
-      seedPhotoId: initial.id,
+      seedPhoto: initial,
       seedProvider: resolvedInitialProvider,
       resolveFallback: thumbnail,
     );
@@ -6225,29 +6242,45 @@ class _AlbumPageState extends State<AlbumPage> with TickerProviderStateMixin {
 /// 相册看图 O(1) 懒查找缩略图映射：
 /// 打开看图器瞬间不再遍历全册照片构造所有 `ImageProvider`，直接透传被点击卡片当前精确实例，
 /// 其余照片仅在看图器实际按 ID 请求时懒创建并缓存。
-class _AlbumLazyThumbProviderMap extends MapBase<String, ImageProvider> {
+class _AlbumLazyThumbProviderMap extends MapBase<String, ImageProvider>
+    implements ViewerThumbnailSource {
   _AlbumLazyThumbProviderMap({
     required List<PhotoItem> photos,
-    required String seedPhotoId,
+    required PhotoItem seedPhoto,
     required ImageProvider seedProvider,
     required ImageProvider Function(PhotoItem photo) resolveFallback,
-  }) : this._internal(photos, seedPhotoId, seedProvider, resolveFallback);
+  }) : this._internal(photos, seedPhoto, seedProvider, resolveFallback);
 
   _AlbumLazyThumbProviderMap._internal(
     this._photos,
-    String seedPhotoId,
+    this._seedPhoto,
     ImageProvider seedProvider,
     this._resolveFallback,
   ) {
-    _cache[seedPhotoId] = seedProvider;
+    _cache[_seedPhoto.id] = seedProvider;
   }
 
   static const int _maxCachedProviders = 96;
   final List<PhotoItem> _photos;
+  final PhotoItem _seedPhoto;
   final ImageProvider Function(PhotoItem photo) _resolveFallback;
   final LinkedHashMap<String, ImageProvider> _cache =
       LinkedHashMap<String, ImageProvider>();
   Map<String, PhotoItem>? _photoIndex;
+
+  @override
+  ImageProvider? thumbnailFor(PhotoItem photo) {
+    final source = photo.id == _seedPhoto.id
+        ? _seedPhoto
+        : _ensurePhotoIndex()[photo.id];
+    if (source == null ||
+        source.assetPath != photo.assetPath ||
+        source.sha256 != photo.sha256 ||
+        source.isAnimatedImage != photo.isAnimatedImage) {
+      return null;
+    }
+    return this[photo.id];
+  }
 
   Map<String, PhotoItem> _ensurePhotoIndex() {
     final existing = _photoIndex;
@@ -6272,7 +6305,7 @@ class _AlbumLazyThumbProviderMap extends MapBase<String, ImageProvider> {
     if (key is! String) return null;
     final cached = _cache[key];
     if (cached != null) return cached;
-    final photo = _ensurePhotoIndex()[key];
+    final photo = key == _seedPhoto.id ? _seedPhoto : _ensurePhotoIndex()[key];
     if (photo == null) return null;
     final created = _resolveFallback(photo);
     _cache[key] = created;

@@ -21,6 +21,7 @@ class _AlbumPosition extends ScrollPositionWithSingleContext {
   });
 
   double? pinchTarget;
+  _GridFocus? editedFocus;
 
   @override
   bool applyViewportDimension(double viewportDimension) {
@@ -38,6 +39,17 @@ class _AlbumPosition extends ScrollPositionWithSingleContext {
     if (target != null) {
       // Wait for the new extent, but correct before the viewport paints.
       final next = target.clamp(minScrollExtent, maxScrollExtent);
+      // An edit can shrink the extent. Anchor subsequent detents to the
+      // clamped destination computed with the new layout, not the old limits.
+      final focus = editedFocus;
+      if (focus != null) {
+        focus.scroll = next;
+        // Clamping can leave the fingers outside the card. Preserve that
+        // actual pivot, including the gap, when the next column width changes.
+        final height = focus.tileWidth(focus.columns) / _GridFocus.aspect;
+        focus.fraction += Offset(0, (next - target) / height);
+      }
+      editedFocus = null;
       if ((pixels - next).abs() > 0.001) {
         correctPixels(next);
         return false;
