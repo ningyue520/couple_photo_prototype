@@ -224,7 +224,12 @@ class _HomeShellPageState extends State<HomeShellPage>
 
   HomeTab _activeTab = HomeTab.albums;
   TimelineFilter _timelineFilter = TimelineFilter.all;
+  final ValueNotifier<TimelineFilter> _timelineFilterNotifier =
+      ValueNotifier<TimelineFilter>(TimelineFilter.all);
   String _selectedCategory = '全部';
+  final ValueNotifier<String> _selectedCategoryNotifier = ValueNotifier<String>(
+    '全部',
+  );
   String? _focusedAlbumId;
   final ValueNotifier<double> _categoryPageValue = ValueNotifier<double>(0.0);
   final ValueNotifier<int> _gridColumnsNotifier = ValueNotifier<int>(3);
@@ -913,9 +918,11 @@ class _HomeShellPageState extends State<HomeShellPage>
           _selectedCategory == renamed.oldName &&
           tabs.contains(renamed.newName)) {
         _selectedCategory = renamed.newName;
+        _selectedCategoryNotifier.value = renamed.newName;
       }
       if (!tabs.contains(_selectedCategory)) {
         _selectedCategory = '全部';
+        _selectedCategoryNotifier.value = '全部';
         _categoryPageValue.value = 0.0;
       } else {
         final nextIdx = tabs.indexOf(_selectedCategory);
@@ -951,6 +958,8 @@ class _HomeShellPageState extends State<HomeShellPage>
     _momentsScrollToTopSignal.dispose();
     _timelineScrollToTopSignal.dispose();
     _timelineScrollController.dispose();
+    _timelineFilterNotifier.dispose();
+    _selectedCategoryNotifier.dispose();
     _categoryPageValue.dispose();
     _gridColumnsNotifier.dispose();
     if (!BackgroundImportCoordinator.instance.hasActiveOrQueuedWork) {

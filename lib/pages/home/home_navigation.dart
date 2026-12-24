@@ -105,6 +105,7 @@ extension _HomeNavigation on _HomeShellPageState {
     if (idx < 0) return;
 
     if (_selectedCategory != category) {
+      _selectedCategoryNotifier.value = category;
       _applyState(() => _selectedCategory = category);
     }
   }

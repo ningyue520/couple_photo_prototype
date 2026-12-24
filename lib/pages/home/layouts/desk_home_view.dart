@@ -165,6 +165,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
     this.onFocusedAlbumChanged,
     this.availableCategories = const <String>[],
     this.isPageActive = true,
+    this.activeCategoryListenable,
     this.onSelectCategory,
     this.onBrowseCategoryPhotos,
     this.onHighlightNewConsumed,
@@ -210,6 +211,7 @@ class DeskHomeCategoryPage extends StatefulWidget {
   final ValueChanged<String?>? onFocusedAlbumChanged;
   final List<String> availableCategories;
   final bool isPageActive;
+  final ValueListenable<String>? activeCategoryListenable;
   final ValueChanged<String>? onSelectCategory;
   final ValueChanged<List<LibraryPhotoEntry>>? onBrowseCategoryPhotos;
   final VoidCallback? onHighlightNewConsumed;
@@ -270,7 +272,10 @@ class _DeskHomeCategoryPageState extends State<DeskHomeCategoryPage> {
   }
 
   void _onScrollToTopRequested() {
-    if (!mounted || !widget.isPageActive || !_scrollController.hasClients) {
+    final bool activeNow = widget.activeCategoryListenable != null
+        ? widget.activeCategoryListenable!.value == widget.category
+        : widget.isPageActive;
+    if (!mounted || !activeNow || !_scrollController.hasClients) {
       return;
     }
     if (_scrollController.offset <= 1.0) return;

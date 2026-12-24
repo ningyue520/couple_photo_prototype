@@ -200,14 +200,57 @@ class SmartTripClusterService {
     return List<SmartAlbumSuggestion>.unmodifiable(suggestions);
   }
 
+  static ({
+    int storeId,
+    int libraryRevision,
+    String dismissedKey,
+    String hiddenKey,
+    String dateKey,
+    List<SmartAlbumSuggestion> result,
+  })? _recentSuggestionsCache;
+
   static List<SmartAlbumSuggestion> recentSuggestions(
     AlbumLibraryStore store, {
     required Set<String> hiddenPhotoIds,
-  }) => detectSuggestions(
-    libraryStore: store,
-    dismissedClusterIds: store.dismissedSmartClusterIds,
-    hiddenPhotoIds: hiddenPhotoIds,
-  ).take(3).toList(growable: false);
+  }) {
+    final now = DateTime.now();
+    final dateKey = '${now.year}-${now.month}-${now.day}';
+    final dismissed = store.dismissedSmartClusterIds;
+    final dismissedKey = dismissed.isEmpty
+        ? ''
+        : ((dismissed.toList()..sort()).join('\u0001'));
+    final hiddenKey = hiddenPhotoIds.isEmpty
+        ? ''
+        : ((hiddenPhotoIds.toList()..sort()).join('\u0001'));
+    final storeId = identityHashCode(store);
+    final rev = store.libraryRevision;
+    final cached = _recentSuggestionsCache;
+    if (cached != null &&
+        cached.storeId == storeId &&
+        cached.libraryRevision == rev &&
+        cached.dismissedKey == dismissedKey &&
+        cached.hiddenKey == hiddenKey &&
+        cached.dateKey == dateKey) {
+      return cached.result;
+    }
+    final computed = List<SmartAlbumSuggestion>.unmodifiable(
+      detectSuggestions(
+        libraryStore: store,
+        dismissedClusterIds: dismissed,
+        hiddenPhotoIds: hiddenPhotoIds,
+        now: now,
+      ).take(3),
+    );
+    _recentSuggestionsCache = (
+      storeId: storeId,
+      libraryRevision: rev,
+      dismissedKey: dismissedKey,
+      hiddenKey: hiddenKey,
+      dateKey: dateKey,
+      result: computed,
+    );
+    return computed;
+  }
 
   /// 返回最值得建议成册的顶部推荐卡片（若无返回 `null`）。
   static SmartAlbumSuggestion? detectTopSuggestion({

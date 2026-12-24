@@ -70,6 +70,7 @@ extension _HomeLayout on _HomeShellPageState {
                   HomeTab.albums => _HomeAlbumsTabView(
                     tabs: tabs,
                     selectedCategory: effectiveCategory,
+                    selectedCategoryListenable: _selectedCategoryNotifier,
                     categoryPageValue: _categoryPageValue,
                     theme: theme,
                     atmosphere: store.themeAtmosphere,
@@ -113,14 +114,18 @@ extension _HomeLayout on _HomeShellPageState {
                           if ((_selectedCategory == oldName ||
                                   _selectedCategory == newName) &&
                               mounted) {
+                            _selectedCategoryNotifier.value = newName;
                             _applyState(() => _selectedCategory = newName);
                           }
                         },
                       );
                     },
                     onPageCategoryChanged: (cat) {
-                      if (_selectedCategory != cat) {
-                        _applyState(() => _selectedCategory = cat);
+                      if (_selectedCategory != cat ||
+                          _selectedCategoryNotifier.value != cat) {
+                        // 手势横滑落定后仅更新局部 Notifier，彻底避免整壳 HomeShellPage/Scaffold/全部页面重建。
+                        _selectedCategory = cat;
+                        _selectedCategoryNotifier.value = cat;
                       }
                     },
                     pageBuilder: (ctx, category) => _buildCategoryGalleryPage(

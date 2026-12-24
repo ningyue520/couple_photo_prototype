@@ -18,102 +18,127 @@ extension _HomeGallery on _HomeShellPageState {
           ? widget.interactionStore
           : _HomeShellPageState._inertListenable,
       builder: (context, _) {
-        final filteredTimeline = _filteredTimelineEntries(allEntries);
-        final bool effectiveSelecting =
-            isActive && _isTimelineSelecting && filteredTimeline.isNotEmpty;
-        return ValueListenableBuilder<int>(
-          valueListenable: _gridColumnsNotifier,
-          builder: (context, gridColumns, _) => HomeTimelineView(
-            scrollController: _timelineScrollController,
-            scrollToTopSignal: _timelineScrollToTopSignal,
-            theme: theme,
-            interactionStore: widget.interactionStore,
-            filteredEntries: filteredTimeline,
-            entriesForFilter: (filter) =>
-                _filteredTimelineEntries(allEntries, filterOverride: filter),
-            gridColumns: gridColumns,
-            pinchSoundEnabled: widget.libraryStore.pinchDetentSoundEnabled,
-            isCouplePaired: _activeCoupleSpaceStore?.isPaired == true,
-            timelineFilter: _timelineFilter,
-            isSelecting: effectiveSelecting,
-            selectedCompositeKeys: _selectedCompositeKeys,
-            onSetSelectEntry: (compositeKey, selected) {
-              _applyState(() {
-                if (selected) {
-                  _selectedCompositeKeys.add(compositeKey);
-                } else {
-                  _selectedCompositeKeys.remove(compositeKey);
-                }
-              });
-            },
-            hiddenSourcePhotoId: _hiddenSourcePhotoId,
-            safeBottom: safeBottom,
-            compositeKeyFor: _compositeKey,
-            onScrollMetricsChanged: _handleScrollDelta,
-            onGridColumnsChanged: (cols) {
-              if (_gridColumnsNotifier.value != cols) {
-                _gridColumnsNotifier.value = cols;
-              }
-            },
-            onToggleSelecting: () => _applyState(() {
-              if (!_isTimelineSelecting && filteredTimeline.isEmpty) {
-                return;
-              }
-              _isTimelineSelecting = !_isTimelineSelecting;
-              if (!_isTimelineSelecting) {
-                _selectedCompositeKeys.clear();
-              }
-            }),
-            onFilterChanged: (filter) => _applyState(() {
-              _timelineFilter = filter;
-              _selectedCompositeKeys.clear();
-              if (_filteredTimelineEntries(allEntries).isEmpty) {
-                _isTimelineSelecting = false;
-              }
-            }),
-            onEmptyActionTap: () {
-              if (_timelineFilter == TimelineFilter.all) {
-                if (_isTimelineSelecting) {
+        return ValueListenableBuilder<TimelineFilter>(
+          valueListenable: _timelineFilterNotifier,
+          builder: (context, activeFilter, _) {
+            final filteredTimeline = _filteredTimelineEntries(
+              allEntries,
+              filterOverride: activeFilter,
+            );
+            final bool effectiveSelecting =
+                isActive && _isTimelineSelecting && filteredTimeline.isNotEmpty;
+            return ValueListenableBuilder<int>(
+              valueListenable: _gridColumnsNotifier,
+              builder: (context, gridColumns, _) => HomeTimelineView(
+                scrollController: _timelineScrollController,
+                scrollToTopSignal: _timelineScrollToTopSignal,
+                theme: theme,
+                interactionStore: widget.interactionStore,
+                filteredEntries: filteredTimeline,
+                entriesForFilter: (filter) =>
+                    _filteredTimelineEntries(allEntries, filterOverride: filter),
+                gridColumns: gridColumns,
+                pinchSoundEnabled: widget.libraryStore.pinchDetentSoundEnabled,
+                isCouplePaired: _activeCoupleSpaceStore?.isPaired == true,
+                timelineFilter: activeFilter,
+                isSelecting: effectiveSelecting,
+                selectedCompositeKeys: _selectedCompositeKeys,
+                onSetSelectEntry: (compositeKey, selected) {
                   _applyState(() {
-                    _isTimelineSelecting = false;
-                    _selectedCompositeKeys.clear();
+                    if (selected) {
+                      _selectedCompositeKeys.add(compositeKey);
+                    } else {
+                      _selectedCompositeKeys.remove(compositeKey);
+                    }
                   });
-                }
-                _handleQuickImportFromTimeline(theme);
-              } else {
-                _applyState(() {
-                  _timelineFilter = TimelineFilter.all;
-                  _isTimelineSelecting = false;
-                  _selectedCompositeKeys.clear();
-                });
-              }
-            },
-            onToggleSelectEntry: (cKey, selected) => _applyState(() {
-              if (selected) {
-                _selectedCompositeKeys.remove(cKey);
-              } else {
-                _selectedCompositeKeys.add(cKey);
-              }
-            }),
-            onStartSelectEntry: (cKey) => _applyState(() {
-              _isTimelineSelecting = true;
-              _selectedCompositeKeys.add(cKey);
-            }),
-            onOpenPhotoWithRect: (entries, index, resolveRect) =>
-                _openPhotoEntriesViewer(
-                  entries,
-                  index,
-                  resolveRect: resolveRect,
-                ),
-            onOpenPhotoWithProvider:
-                (entries, index, resolveRect, initialProvider) =>
+                },
+                hiddenSourcePhotoId: _hiddenSourcePhotoId,
+                safeBottom: safeBottom,
+                compositeKeyFor: _compositeKey,
+                onScrollMetricsChanged: _handleScrollDelta,
+                onGridColumnsChanged: (cols) {
+                  if (_gridColumnsNotifier.value != cols) {
+                    _gridColumnsNotifier.value = cols;
+                  }
+                },
+                onToggleSelecting: () => _applyState(() {
+                  if (!_isTimelineSelecting && filteredTimeline.isEmpty) {
+                    return;
+                  }
+                  _isTimelineSelecting = !_isTimelineSelecting;
+                  if (!_isTimelineSelecting) {
+                    _selectedCompositeKeys.clear();
+                  }
+                }),
+                onFilterChanged: (filter) {
+                  final prevNeedsScope =
+                      _timelineFilter == TimelineFilter.hearts ||
+                      _timelineFilter == TimelineFilter.whispers;
+                  final nextNeedsScope =
+                      filter == TimelineFilter.hearts ||
+                      filter == TimelineFilter.whispers;
+                  final prevSelecting = _isTimelineSelecting;
+                  _timelineFilter = filter;
+                  if (!prevNeedsScope && !nextNeedsScope && !prevSelecting) {
+                    // 常用筛选间横滑落定仅局部更新 _timelineFilterNotifier，零整壳重建。
+                    _selectedCompositeKeys.clear();
+                    _timelineFilterNotifier.value = filter;
+                    return;
+                  }
+                  _applyState(() {
+                    _timelineFilterNotifier.value = filter;
+                    _selectedCompositeKeys.clear();
+                    if (_filteredTimelineEntries(allEntries).isEmpty) {
+                      _isTimelineSelecting = false;
+                    }
+                  });
+                },
+                onEmptyActionTap: () {
+                  if (_timelineFilter == TimelineFilter.all) {
+                    if (_isTimelineSelecting) {
+                      _applyState(() {
+                        _isTimelineSelecting = false;
+                        _selectedCompositeKeys.clear();
+                      });
+                    }
+                    _handleQuickImportFromTimeline(theme);
+                  } else {
+                    _applyState(() {
+                      _timelineFilter = TimelineFilter.all;
+                      _timelineFilterNotifier.value = TimelineFilter.all;
+                      _isTimelineSelecting = false;
+                      _selectedCompositeKeys.clear();
+                    });
+                  }
+                },
+                onToggleSelectEntry: (cKey, selected) => _applyState(() {
+                  if (selected) {
+                    _selectedCompositeKeys.remove(cKey);
+                  } else {
+                    _selectedCompositeKeys.add(cKey);
+                  }
+                }),
+                onStartSelectEntry: (cKey) => _applyState(() {
+                  _isTimelineSelecting = true;
+                  _selectedCompositeKeys.add(cKey);
+                }),
+                onOpenPhotoWithRect: (entries, index, resolveRect) =>
                     _openPhotoEntriesViewer(
                       entries,
                       index,
                       resolveRect: resolveRect,
-                      initialProvider: initialProvider,
                     ),
-          ),
+                onOpenPhotoWithProvider:
+                    (entries, index, resolveRect, initialProvider) =>
+                        _openPhotoEntriesViewer(
+                          entries,
+                          index,
+                          resolveRect: resolveRect,
+                          initialProvider: initialProvider,
+                        ),
+              ),
+            );
+          },
         );
       },
     );
@@ -353,6 +378,7 @@ extension _HomeGallery on _HomeShellPageState {
       availableCategories: store.categories,
       isPageActive:
           _activeTab == HomeTab.albums && category == _selectedCategory,
+      activeCategoryListenable: _selectedCategoryNotifier,
       theme: theme,
       themeId: _effectiveThemeId(store),
       ambientTintEnabled: store.ambientTintEnabled,

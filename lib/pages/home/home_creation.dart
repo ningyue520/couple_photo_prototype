@@ -884,6 +884,7 @@ extension _HomeCreation on _HomeShellPageState {
         if (widget.libraryStore.renameCategory(category, trimmed)) {
           if ((prevSelected == category || _selectedCategory == trimmed) &&
               mounted) {
+            _selectedCategoryNotifier.value = trimmed;
             _applyState(() => _selectedCategory = trimmed);
           }
         } else if (mounted) {
@@ -898,6 +899,7 @@ extension _HomeCreation on _HomeShellPageState {
     } else if (action == 'delete') {
       if (_selectedCategory == category) {
         _selectedCategory = '全部';
+        _selectedCategoryNotifier.value = '全部';
         _categoryPageValue.value = 0.0;
       }
       widget.libraryStore.deleteCategory(category);

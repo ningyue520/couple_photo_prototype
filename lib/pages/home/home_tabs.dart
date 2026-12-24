@@ -6,6 +6,7 @@ class _HomeAlbumsTabView extends StatefulWidget {
   const _HomeAlbumsTabView({
     required this.tabs,
     required this.selectedCategory,
+    required this.selectedCategoryListenable,
     required this.categoryPageValue,
     required this.theme,
     required this.atmosphere,
@@ -33,6 +34,7 @@ class _HomeAlbumsTabView extends StatefulWidget {
 
   final List<String> tabs;
   final String selectedCategory;
+  final ValueListenable<String> selectedCategoryListenable;
   final ValueNotifier<double> categoryPageValue;
   final AdaptivePhotoTheme theme;
   final ThemeAtmosphere atmosphere;
@@ -152,35 +154,40 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
       key: const ValueKey<String>('home_albums_tab'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        AnimatedBuilder(
-          animation: widget.coupleListenable,
-          builder: (context, _) => HomeMagazineHeader(
-            theme: widget.theme,
-            atmosphere: widget.atmosphere,
-            coupleLabel: widget.coupleLabelBuilder(),
-            isCouplePaired: widget.isCouplePairedBuilder(),
-            togetherDays: widget.togetherDays,
-            albumCount: widget.albumCount,
-            totalPhotoCount: widget.totalPhotoCount,
-            compactLandscape: widget.compactLandscape,
-            couplePresenceSlot: widget.couplePresenceHeaderSlotBuilder?.call(),
-            onSearchTap: widget.onSearchTap,
-            onAtmosphereTap: widget.onAtmosphereTap,
-            onSettingsTap: widget.onSettingsTap,
-            onVaultSecretTrigger: widget.onVaultSecretTrigger,
-            onHeaderTap: widget.onHeaderTap,
-            onCoupleProfileTap: widget.onCoupleProfileTap,
+        RepaintBoundary(
+          child: AnimatedBuilder(
+            animation: widget.coupleListenable,
+            builder: (context, _) => HomeMagazineHeader(
+              theme: widget.theme,
+              atmosphere: widget.atmosphere,
+              coupleLabel: widget.coupleLabelBuilder(),
+              isCouplePaired: widget.isCouplePairedBuilder(),
+              togetherDays: widget.togetherDays,
+              albumCount: widget.albumCount,
+              totalPhotoCount: widget.totalPhotoCount,
+              compactLandscape: widget.compactLandscape,
+              couplePresenceSlot: widget.couplePresenceHeaderSlotBuilder?.call(),
+              onSearchTap: widget.onSearchTap,
+              onAtmosphereTap: widget.onAtmosphereTap,
+              onSettingsTap: widget.onSettingsTap,
+              onVaultSecretTrigger: widget.onVaultSecretTrigger,
+              onHeaderTap: widget.onHeaderTap,
+              onCoupleProfileTap: widget.onCoupleProfileTap,
+            ),
           ),
         ),
         if (widget.statusBanner != null) widget.statusBanner!,
-        HomeCategoryTabBar(
-          tabs: widget.tabs,
-          categoryPageValue: widget.categoryPageValue,
-          selectedCategory: widget.selectedCategory,
-          theme: widget.theme,
-          onSelectCategory: widget.onSelectCategory,
-          onLongPressCategory: widget.onLongPressCategory,
-          onAddCategoryTap: widget.onAddCategoryTap,
+        RepaintBoundary(
+          child: HomeCategoryTabBar(
+            tabs: widget.tabs,
+            categoryPageValue: widget.categoryPageValue,
+            selectedCategory: widget.selectedCategory,
+            selectedCategoryListenable: widget.selectedCategoryListenable,
+            theme: widget.theme,
+            onSelectCategory: widget.onSelectCategory,
+            onLongPressCategory: widget.onLongPressCategory,
+            onAddCategoryTap: widget.onAddCategoryTap,
+          ),
         ),
         const SizedBox(height: 6),
         Expanded(
@@ -204,7 +211,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
                       .round()
                       .clamp(0, widget.tabs.length - 1);
                   final String settledCat = widget.tabs[settledIdx];
-                  if (widget.selectedCategory != settledCat) {
+                  if (widget.selectedCategoryListenable.value != settledCat) {
                     V3HapticsBridge.trigger('glass_switch');
                     widget.onPageCategoryChanged(settledCat);
                   }
@@ -228,7 +235,7 @@ class _HomeAlbumsTabViewState extends State<_HomeAlbumsTabView> {
                 // 手势横滑途中绝不触发整壳 setState，交由 ScrollEndNotification 落定后再提交状态。
                 if (_isUserDragging) return;
                 final cat = widget.tabs[idx];
-                if (widget.selectedCategory != cat) {
+                if (widget.selectedCategoryListenable.value != cat) {
                   V3HapticsBridge.trigger('glass_switch');
                   widget.onPageCategoryChanged(cat);
                 }

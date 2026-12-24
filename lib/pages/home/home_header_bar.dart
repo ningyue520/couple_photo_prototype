@@ -527,6 +527,7 @@ class HomeCategoryTabBar extends StatefulWidget {
     required this.tabs,
     required this.categoryPageValue,
     this.selectedCategory,
+    this.selectedCategoryListenable,
     this.categoryTabKeys,
     required this.theme,
     required this.onSelectCategory,
@@ -537,6 +538,7 @@ class HomeCategoryTabBar extends StatefulWidget {
   final List<String> tabs;
   final ValueListenable<double> categoryPageValue;
   final String? selectedCategory;
+  final ValueListenable<String>? selectedCategoryListenable;
   final Map<String, GlobalKey>? categoryTabKeys;
   final AdaptivePhotoTheme theme;
   final ValueChanged<String> onSelectCategory;
@@ -549,21 +551,61 @@ class HomeCategoryTabBar extends StatefulWidget {
 
 class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
   final Map<String, GlobalKey> _ownedTabKeys = <String, GlobalKey>{};
+  String? _lastScrolledCategory;
 
   Map<String, GlobalKey> get _effectiveKeys =>
       widget.categoryTabKeys ?? _ownedTabKeys;
 
   @override
+  void initState() {
+    super.initState();
+    _lastScrolledCategory =
+        widget.selectedCategoryListenable?.value ?? widget.selectedCategory;
+    widget.selectedCategoryListenable?.addListener(_onSelectedCategoryChanged);
+  }
+
+  @override
   void didUpdateWidget(covariant HomeCategoryTabBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final nextCat = widget.selectedCategory;
-    if (nextCat != null && nextCat != oldWidget.selectedCategory) {
+    if (oldWidget.selectedCategoryListenable !=
+        widget.selectedCategoryListenable) {
+      oldWidget.selectedCategoryListenable?.removeListener(
+        _onSelectedCategoryChanged,
+      );
+      widget.selectedCategoryListenable?.addListener(
+        _onSelectedCategoryChanged,
+      );
+    }
+    final nextCat =
+        widget.selectedCategoryListenable?.value ?? widget.selectedCategory;
+    if (nextCat != null && nextCat != oldWidget.selectedCategory &&
+        nextCat != _lastScrolledCategory) {
+      _lastScrolledCategory = nextCat;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _scrollCategoryIntoView(nextCat);
         }
       });
     }
+  }
+
+  @override
+  void dispose() {
+    widget.selectedCategoryListenable?.removeListener(
+      _onSelectedCategoryChanged,
+    );
+    super.dispose();
+  }
+
+  void _onSelectedCategoryChanged() {
+    final nextCat = widget.selectedCategoryListenable?.value;
+    if (!mounted || nextCat == null || nextCat == _lastScrolledCategory) return;
+    _lastScrolledCategory = nextCat;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _scrollCategoryIntoView(nextCat);
+      }
+    });
   }
 
   void _scrollCategoryIntoView(String category) {
@@ -682,7 +724,7 @@ class _HomeCategoryTabBarState extends State<HomeCategoryTabBar> {
   }
 }
 
-class _CategoryTabItem extends StatelessWidget {
+class _CategoryTabItem extends StatefulWidget {
   const _CategoryTabItem({
     required this.category,
     required this.tabKey,
@@ -706,77 +748,127 @@ class _CategoryTabItem extends StatelessWidget {
   final VoidCallback? onLongPress;
 
   @override
+  State<_CategoryTabItem> createState() => _CategoryTabItemState();
+}
+
+class _CategoryTabItemState extends State<_CategoryTabItem> {
+  double _proximity = 0.0;
+  double _indicatorOffsetX = 0.0;
+
+  ({double proximity, double offsetX}) _compute() {
+    final double delta = widget.index - widget.categoryPageValue.value;
+    return (
+      proximity: (1.0 - delta.abs()).clamp(0.0, 1.0),
+      offsetX: -delta.clamp(-1.0, 1.0) * 6.0,
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = _compute();
+    _proximity = initial.proximity;
+    _indicatorOffsetX = initial.offsetX;
+    widget.categoryPageValue.addListener(_onPageValueChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _CategoryTabItem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.categoryPageValue != widget.categoryPageValue) {
+      oldWidget.categoryPageValue.removeListener(_onPageValueChanged);
+      widget.categoryPageValue.addListener(_onPageValueChanged);
+    }
+    final next = _compute();
+    _proximity = next.proximity;
+    _indicatorOffsetX = next.offsetX;
+  }
+
+  @override
+  void dispose() {
+    widget.categoryPageValue.removeListener(_onPageValueChanged);
+    super.dispose();
+  }
+
+  void _onPageValueChanged() {
+    if (!mounted) return;
+    final next = _compute();
+    // 远端未进入插值区间的分类 Tab 在拖动期间严格零 rebuild。
+    if ((next.proximity - _proximity).abs() < 0.004 &&
+        (next.offsetX - _indicatorOffsetX).abs() < 0.004) {
+      return;
+    }
+    setState(() {
+      _proximity = next.proximity;
+      _indicatorOffsetX = next.offsetX;
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final theme = widget.theme;
+    final double proximity = _proximity;
+    final Color labelColor = Color.lerp(
+      theme.textSecondary,
+      theme.textPrimary,
+      proximity,
+    )!;
+    final double curveVal = Curves.easeOutCubic.transform(proximity);
+
     return Padding(
-      key: tabKey,
+      key: widget.tabKey,
       padding: const EdgeInsets.only(right: 16.0),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onLongPress: editable ? onLongPress : null,
+        onLongPress: widget.editable ? widget.onLongPress : null,
         onTap: () {
           V3HapticsBridge.trigger('glass_switch');
-          onSelect();
+          widget.onSelect();
         },
         child: SizedBox(
-          height: barHeight,
+          height: widget.barHeight,
           child: Center(
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-              child: ValueListenableBuilder<double>(
-                valueListenable: categoryPageValue,
-                builder: (context, currentPageValue, _) {
-                  final double delta = index - currentPageValue;
-                  final double proximity = (1.0 - delta.abs()).clamp(0.0, 1.0);
-                  final Color labelColor = Color.lerp(
-                    theme.textSecondary,
-                    theme.textPrimary,
-                    proximity,
-                  )!;
-                  final double curveVal =
-                      Curves.easeOutCubic.transform(proximity);
-                  final double indicatorOffsetX = -delta.clamp(-1.0, 1.0) * 6.0;
-
-                  return Column(
-                    mainAxisSize: MainAxisSize.min,
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: <Widget>[
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 140),
-                        child: Text(
-                          category,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: ThemeTypography.bodyStyle(
-                            fontSize: 14.0,
-                            height: 1.25,
-                            fontWeight: FontWeight.w500,
-                            color: labelColor,
-                          ),
-                        ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 140),
+                    child: Text(
+                      widget.category,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ThemeTypography.bodyStyle(
+                        fontSize: 14.0,
+                        height: 1.25,
+                        fontWeight: FontWeight.w500,
+                        color: labelColor,
                       ),
-                      const SizedBox(height: 3.5),
-                      Transform.translate(
-                        offset: Offset(indicatorOffsetX, 0),
-                        child: SizedBox(
-                          width: 20.0,
-                          height: 2.4,
-                          child: Transform.scale(
-                            scaleX: curveVal,
-                            alignment: Alignment.center,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(99),
-                                color: theme.controlActiveBg.withValues(
-                                  alpha: proximity,
-                                ),
-                              ),
+                    ),
+                  ),
+                  const SizedBox(height: 3.5),
+                  Transform.translate(
+                    offset: Offset(_indicatorOffsetX, 0),
+                    child: SizedBox(
+                      width: 20.0,
+                      height: 2.4,
+                      child: Transform.scale(
+                        scaleX: curveVal,
+                        alignment: Alignment.center,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(99),
+                            color: theme.controlActiveBg.withValues(
+                              alpha: proximity,
                             ),
                           ),
                         ),
                       ),
-                    ],
-                  );
-                },
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
