@@ -29,3 +29,14 @@ gallery card and filmstrip. Require a single activation, no unavailable
 long-press action, and alignment to the selected frame without animation.
 Keep pointer gestures and thumbnail layout unchanged. Run the full suite,
 analyzer and the V12 QA gate with split ARM64 code 5240 before archiving.
+
+## 5241 gesture polish
+
+Verify curved swipes on the viewer front before locking horizontal intent for the
+contact. Preserve deliberate flip, dismiss, zoom and filmstrip gestures. Give
+pinch detents a stronger leading impulse while preserving other cues, cooldowns,
+zoom thresholds and system preferences. Reduce album fine movement by 8%,
+with a maximum correction of 0.05 stops per gesture. Keep the timeline
+mapping unchanged. Protect the snap from a boundary effect for 42 ms.
+Check widget and native regressions,
+then verify the signed ARM64 QA upgrade from 5240. Motor feel needs device QA.

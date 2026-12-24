@@ -960,7 +960,11 @@ class MainActivity : FlutterFragmentActivity() {
         }
         MethodChannel(messenger, "couple_photo_prototype/haptics").setMethodCallHandler { call, result ->
             if (call.method == "play") {
-                hapticEngine.play(call.argument<String>("cue"), window.decorView)
+                hapticEngine.play(
+                    call.argument<String>("cue"),
+                    window.decorView,
+                    pinch = call.argument<Boolean>("pinch") == true,
+                )
                 result.success(null)
             } else {
                 result.notImplemented()

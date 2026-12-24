@@ -37,7 +37,7 @@ class HapticsService {
 
   bool _sparkleCoolingDown = false;
 
-  Future<void> trigger(HapticCue cue) async {
+  Future<void> trigger(HapticCue cue, {bool pinch = false}) async {
     if (cue == HapticCue.sparkleCharge) {
       if (_sparkleCoolingDown) return;
       _sparkleCoolingDown = true;
@@ -48,7 +48,10 @@ class HapticsService {
     }
 
     try {
-      await _channel.invokeMethod<void>('play', {'cue': cue.wireName});
+      await _channel.invokeMethod<void>('play', {
+        'cue': cue.wireName,
+        if (pinch && cue == HapticCue.detentSnap) 'pinch': true,
+      });
     } on MissingPluginException {
       await _fallback(cue);
     } on PlatformException {

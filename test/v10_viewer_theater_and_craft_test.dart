@@ -421,10 +421,13 @@ void main() {
           .map((p) => LibraryPhotoEntry(album: album, photo: p))
           .toList();
 
+      final hidden = ValueNotifier<String?>(null);
+      addTearDown(hidden.dispose);
       await tester.pumpWidget(
         MaterialApp(
           theme: AppTheme.buildTheme(),
           home: PhotoViewerPage(
+            hiddenSourcePhotoIdNotifier: hidden,
             entries: entries,
             initialIndex: 0,
             interactionStore: interactions,
@@ -453,6 +456,28 @@ void main() {
       await _pumpFrames(tester, 420);
       expect(find.text('下拉翻回正面'), findsNothing);
       expect(find.byType(PhotoViewerPage), findsOneWidget);
+
+      for (final sign in [1.0, -1.0]) {
+        int index() => tester
+            .widget<ViewerFilmstripScrubber>(find.byType(ViewerFilmstripScrubber))
+            .currentIndex;
+        final before = index();
+        final swipe = await tester.startGesture(const Offset(320, 422));
+        for (final point in [
+          Offset(-6, sign * 22),
+          Offset(-86, sign * 56),
+          Offset(-34, sign * 108),
+          Offset(-270, sign * 130),
+        ]) {
+          await swipe.moveTo(const Offset(320, 422) + point);
+          await tester.pump(const Duration(milliseconds: 32));
+          expect(hidden.value, isNull);
+        }
+        await swipe.up();
+        await _pumpFrames(tester, 650);
+        expect(index(), before + 1);
+        expect(find.byKey(const Key('viewer_filmstrip_list')), findsOneWidget);
+      }
     });
 
     testWidgets('EXIF 暗房信息卡点击校准拍摄时间回调落盘 updatePhotoTakenAt', (tester) async {

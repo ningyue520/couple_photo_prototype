@@ -177,9 +177,21 @@ object HapticCueCatalog {
 
     val ALL_CUE_NAMES: Set<String> = SPECS.keys
 
-    fun specFor(rawCue: String?): HapticCueSpec? {
+    // Separate cache key so a favorite tap never reuses the zoom effect.
+    private val pinchSnap = HapticCueSpec(
+        wireName = "pinch_snap",
+        primitives = listOf(
+            PrimitiveStep(PrimitiveKind.CLICK, 1.0f, 0),
+            PrimitiveStep(PrimitiveKind.TICK, 0.55f, 8),
+        ),
+        fallback = WaveformFallback(longArrayOf(0, 14, 8, 7), intArrayOf(0, 255, 0, 130)),
+        minIntervalMs = DETENT_SNAP_THROTTLE_MS,
+        legacyHeavyFeedback = true,
+    )
+
+    fun specFor(rawCue: String?, pinch: Boolean = false): HapticCueSpec? {
         val key = rawCue?.trim()?.lowercase() ?: return null
-        return SPECS[key]
+        return if (pinch && key == CUE_DETENT_SNAP) pinchSnap else SPECS[key]
     }
 
     /**
@@ -374,8 +386,8 @@ class HapticCompositionEngine(
         }
     }
 
-    fun play(rawCue: String?, fallbackView: View? = null): Boolean {
-        val spec = HapticCueCatalog.specFor(rawCue) ?: return false
+    fun play(rawCue: String?, fallbackView: View? = null, pinch: Boolean = false): Boolean {
+        val spec = HapticCueCatalog.specFor(rawCue, pinch) ?: return false
         val nowMs = SystemClock.elapsedRealtime()
         // 优先走零成本内存棘轮节流，彻底避免 120Hz 手势被节流的帧仍在主线程打 Binder IPC
         if (!throttleGate.shouldAllow(spec, nowMs)) {

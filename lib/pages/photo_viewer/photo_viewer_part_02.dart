@@ -947,6 +947,7 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
         return;
       }
       _trackingPointer = event.pointer;
+      _horizontalPageDrag = false;
       _pointerStartPos = event.position;
       _flipDragAnchorPos = event.position;
       _flipGesture.begin(event.timeStamp, event.position.dy);
@@ -1072,27 +1073,24 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
 
     final totalDelta = event.position - _pointerStartPos!;
 
-    // 1. 下拉跟手缩回返回（全程由 ValueNotifier 局部刷新，零整页 rebuild）
-    if (_isPullingDown) {
-      final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
-      final clampedDy = totalDelta.dy.clamp(0.0, screenH * 0.75);
-      final nextScale = (1.0 - clampedDy / (screenH * 1.35)).clamp(0.66, 1.0);
-      _pullState.value = _PullTransformState(
-        Offset(totalDelta.dx * 0.45, clampedDy),
-        nextScale,
-      );
-      return;
-    }
-
     // 2. 上推 3D 掀卡翻面（支持翻面中途无缝顺滑反推回正，零角度跳变）
     if (_isDraggingFlipUp) {
       _dragFlip(event);
       return;
     }
 
-    // 初次进入单向手势分流（收紧死区 18.0px + 竖横斜率比 1.85 彻底防左右翻页误触发；
-    // 全屏单指上滑 100% 专属 3D 翻面，全屏单指下拉 100% 专属跟手 Hero 退出）
-    if (totalDelta.dy.abs() > 18.0 &&
+    // Keep a curved page swipe on the paging axis until the next contact.
+    if (_horizontalPageDrag) return;
+    if (!_isPullingDown && !_pointerInterruptedFlip &&
+        totalDelta.dx.abs() >= 14 &&
+        totalDelta.dx.abs() >= totalDelta.dy.abs()) {
+      _horizontalPageDrag = true;
+      return;
+    }
+
+    // Allow a short curved lead-in without delaying an interrupted flip.
+    if (!_isPullingDown &&
+        totalDelta.dy.abs() > (_pointerInterruptedFlip ? 18.0 : 30.0) &&
         totalDelta.dy.abs() > totalDelta.dx.abs() * 1.85) {
       if (totalDelta.dy > 0 &&
           !_pointerInterruptedFlip &&
@@ -1116,6 +1114,17 @@ extension _PhotoViewerPart02 on _PhotoViewerPageState {
         _isDraggingFlipUp = true;
         _dragFlip(event);
       }
+    }
+
+    if (_isPullingDown) {
+      final screenH = MediaQuery.sizeOf(context).height.clamp(420.0, 1400.0);
+      final clampedDy = totalDelta.dy.clamp(0.0, screenH * 0.75);
+      final nextScale = (1.0 - clampedDy / (screenH * 1.35)).clamp(0.66, 1.0);
+      _pullState.value = _PullTransformState(
+        Offset(totalDelta.dx * 0.45, clampedDy),
+        nextScale,
+      );
+      return;
     }
   }
 

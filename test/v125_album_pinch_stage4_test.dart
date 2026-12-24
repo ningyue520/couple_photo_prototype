@@ -254,6 +254,10 @@ void main() {
           directTracking: true,
         );
         final startGain = (zAt(190.0) - zAt(180.0)).abs();
+        if (span == 180) {
+          // A 10 px spread previously advanced about 0.183 stops.
+          expect(startGain, closeTo(0.168, 0.002));
+        }
         final midGain = (zAt(240.0) - zAt(230.0)).abs();
         final reverseGain = (zAt(180.0) - zAt(190.0)).abs();
         // 起步响应不得低于中段（彻底消除旧版 0.32 起步死区）
@@ -1305,6 +1309,15 @@ void main() {
       'album haptics omit preDetentTension, suppress rapid threshold oscillation and distinguish boundaryThud without click sound',
       (tester) async {
         final haptics = <HapticCue>[];
+        final calls = <MethodCall>[];
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('couple_photo_prototype/haptics'),
+          (call) async {
+            calls.add(call);
+            haptics.add(HapticCue.fromWireName(call.arguments['cue'] as String)!);
+            return null;
+          },
+        );
         final sounds = <AppSoundEffect>[];
         var clockMs = 1000;
         var active = 3;
@@ -1328,7 +1341,6 @@ void main() {
                       horizontalInsets: 32,
                       maxWidth: double.infinity,
                     ),
-                    onHapticCue: haptics.add,
                     onSoundEffect: sounds.add,
                     onDetentChanged: (v) => setState(() => active = v),
                     builder: (_, _, _) => const SizedBox.expand(),
@@ -1360,6 +1372,7 @@ void main() {
         await moveTo(1.66, 40);
         expect(active, 4);
         expect(haptics, <HapticCue>[HapticCue.detentSnap]);
+        expect(calls.single.arguments, {'cue': 'detent_snap', 'pinch': true});
         expect(sounds, <AppSoundEffect>[AppSoundEffect.detentClick]);
 
         // 80ms 内快速反向跨回 3 列（< 120ms 反向防高频连振窗）：不重复振动
@@ -1370,8 +1383,12 @@ void main() {
         // 充分间隔后跨入 4 列并顶到极限边界：触发 boundaryThud 但不额外播 detentClick
         await moveTo(1.70, 200);
         final clicksBeforeBoundary = sounds.length;
+        await moveTo(2.28, 16);
+        expect(haptics.last, HapticCue.detentSnap);
+        await moveTo(1.90, 40);
         await moveTo(2.28, 120);
         expect(haptics.last, HapticCue.boundaryThud);
+        expect(calls.last.arguments, {'cue': 'boundary_thud'});
         expect(sounds.length, clicksBeforeBoundary);
 
         // 在边界附近微晃（2.28 -> 2.10 -> 2.28 未退过重武装阈值 2.03）：不得重复震动

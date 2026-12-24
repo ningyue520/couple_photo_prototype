@@ -274,7 +274,12 @@ class DetentPinchMath {
 
     final double deltaDetents =
         (-log2Ratio / stepLog2) * pixelWeight + linearAssist;
-    final double raw = anchorIndex + deltaDetents;
+    // Slow fine adjustments by 8%, capping the extra travel at 1/20 stop
+    // so long multi-stop gestures keep their pace in both directions.
+    final fineAdjustment = directTracking
+        ? (deltaDetents * 0.08).clamp(-0.05, 0.05)
+        : 0.0;
+    final double raw = anchorIndex + deltaDetents - fineAdjustment;
 
     if (raw < 0.0) {
       return -rubberBand(-raw);
@@ -853,7 +858,7 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
     if (widget.onHapticCue != null) {
       widget.onHapticCue!(cue);
     } else {
-      unawaited(HapticsService.instance.trigger(cue));
+      unawaited(HapticsService.instance.trigger(cue, pinch: true));
     }
   }
 
@@ -885,7 +890,9 @@ class _DetentPinchZoomStageState<T> extends State<DetentPinchZoomStage<T>>
 
   void _emitBoundaryHaptic() {
     final now = _nowMs();
-    if (_isAlbumGridMode && now - _lastBoundaryHapticMs < 160) {
+    // A second effect would cut off the click when one move crosses both gates.
+    if (_isAlbumGridMode &&
+        (now - _lastBoundaryHapticMs < 160 || now - _lastSnapHapticMs < 42)) {
       return;
     }
     _lastBoundaryHapticMs = now;

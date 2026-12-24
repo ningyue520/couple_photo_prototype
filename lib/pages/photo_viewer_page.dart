@@ -419,6 +419,7 @@ class _PhotoViewerPageState extends State<PhotoViewerPage>
   // 单指向下跟手拉回 / 向上 3D 掀卡翻面 / 背面下拉翻回指针状态
   int _activePointers = 0;
   int? _trackingPointer;
+  bool _horizontalPageDrag = false;
   Offset? _pointerStartPos;
   Offset? _flipDragAnchorPos;
   final _flipGesture = FlipGesture();

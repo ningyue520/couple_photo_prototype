@@ -143,3 +143,7 @@
 
 - For the V12.5 filmstrip, reduced motion must jump to the rounded frame. Passing Duration.zero to ScrollController.animateTo asserts. Semantics with excludeSemantics must expose supported actions directly. Test the labeled node, since the outer repaint boundary can resolve to a different node.
 - QA 5240 was built from c010701 with build number 3240 plus ARM64 split offset. The verified Desktop/12.0 artifact SHA-256 is 5811a846bc5ec94cee13ff5d5a8d6e369a1ed75d392e90428bd4188877062db4. Do not reuse 5240. The x64 QA smoke run was disposable. ARM64 device upgrade, TalkBack and physical frame pacing remain pending.
+
+- For V12.5 viewer paging, latch horizontal intent per front-side contact. A curved start can exceed 18 logical pixels before paging wins. Test the selected index as well as the absence of a dismiss or flip.
+- Album fine tracking uses a bounded correction. Uniform slowdown changed which frame crossed the detent on immediate and 50 ms reverse takeovers. Keep both continuity limits. The pinch variant needs an independent Android effect cache key because other actions share detent_snap.
+- Delivered QA 5241 (12.5.0, ARM64 split from 3241) to Desktop/12.0. SHA-256 491b59dbdba1e721954d1b83bb3222312931da10bd348b737147858765bc6785. Keep this folder APK-only. The old 5222 testing note is in V12.5.
